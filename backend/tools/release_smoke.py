@@ -4,7 +4,7 @@ import argparse
 import json
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 BACKEND = "http://127.0.0.1:18000"
@@ -94,7 +94,8 @@ def ready_console() -> None:
             html = request(CONSOLE)
             require(b"<!doctype html>" in html[:200].lower(), "Console did not return HTML")
             return
-        except (URLError, RuntimeError):
+        # Docker can publish the port before Next.js accepts HTTP requests.
+        except (OSError, RuntimeError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1)
