@@ -58,7 +58,8 @@
       不应静默走环境里的 `HTTP(S)_PROXY`；确需代理出网时显式置 `true` 并记录原因
 - [ ] **依赖漏洞已清零（两侧均已实测满足）**：后端 `pip-audit -r backend/requirements.txt --strict`
       退出码为 0（2026-09-26 实测通过）；前端 2026-09-27 刷新后 OSV 复核全量锁文件
-      （437 包）与生产树（58 包）均零公告，CI `npm audit --audit-level=high` 已转阻断。
+  （437 包）与生产树（58 包）均零公告。当前 CI 用 `npm audit --omit=dev --audit-level=moderate`
+  阻断中等及以上的生产依赖公告。
       复跑方式：`python frontend/tools/osv_npm_audit.py --prod-only`
 
 ## 4. 可观测性与运维
@@ -194,13 +195,42 @@ stdout 消费与限流/上游三条要求，否则测得的数字无效）。
 ## 7. 发布后迭代
 
 - 跟踪 `requirements*.txt` 安全更新（建议每月一次依赖审计）
-- **依赖自动更新已配置**：`.github/dependabot.yml` —— pip（`/backend`）与 npm（`/frontend`）
-  每周一 09:00 Asia/Shanghai、github-actions 每月；minor/patch 按生态分组成单个 PR，major 不进组；
-  `next` / `eslint-config-next` / `react` / `react-dom` 被显式忽略，因为它们是**成组精确锁定**的，
-  必须一起动并人工验证。⚠️ **安全更新（security updates）还需在仓库 Settings 里单独开启** ——
-  配置文件管不到那一项。
+- **依赖更新与审计**。每周一 09:00（北京时间）检查 pip 和 npm 的版本更新，
+  Next.js、React 和各自的配套包单独成组。每周一 09:23 的 CI 扫描后端和前端生产依赖。
+  Dependabot 安全更新的开关位于 GitHub 仓库设置。
 - **前端判定逻辑有单元测试守护**：`frontend` 的 `vitest` 套件在 CI 的 Lint 与 Build 之间跑
   `npm test`（邮箱形状、注册状态文案等分支逻辑）。新增此类判定必须抽成纯函数并补用例，
   否则形成无人守的空白 —— `next build` + `tsc` 不会因为「把网络故障写成策略结论」而变红。
 - 拦截规则误报/漏报反馈渠道已建立
 - 版本发布走 CI 全绿后发布
+
+## 8. 复跑发布验收
+
+在仓库根目录执行。验收栈在本机回环地址上使用控制台 `13000`、网关 `18000`，
+使用独立项目和测试库，模型响应由本地容器提供。打开 Docker Engine 后再运行。
+
+```powershell
+$smoke = @('--env-file', 'backend/tools/release-smoke.env', '-p', 'shadowagent-release-smoke',
+           '-f', 'docker-compose.yml', '-f', 'backend/tools/release-smoke.compose.yml')
+try {
+    docker compose @smoke up -d --build --wait --wait-timeout 120
+    if ($LASTEXITCODE -ne 0) { throw '验收栈没有成功启动' }
+    python backend/tools/release_smoke.py
+    if ($LASTEXITCODE -ne 0) { throw '发布验收失败' }
+} finally {
+    docker compose @smoke down -v --remove-orphans
+}
+```
+
+正式上线前，用测试环境的供应商凭据和合成数据再走一次第 3 节的真实客户端验收。
+升级现有部署时先备份数据卷，再用 `docker compose up -d --build` 重建服务并保留原卷，
+随后核对登录、网关健康状态和一次流式调用。
+
+### 复查正常请求误报
+
+在 `backend` 安装 `requirements-dev.txt` 后，运行
+`python -m pytest tests/test_benign_traffic.py -v --durations=24`。
+用例按中英文、任务、单轮和多轮标识，便于定位被拒绝的正常请求。用例通过意味着请求真正到达了
+本地替身。命令给出的耗时包含 HTTP、网关判断和替身响应，可用于比较同一台机器上的改动。
+召回率和集成这批用例前的留出基线见[检测基准](benchmarks/injection-detection.md)。后续评估向量方案时，
+应先固定这组良性回归以及独立留出集，再比较误报、召回和延迟。

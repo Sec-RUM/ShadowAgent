@@ -13,6 +13,7 @@ COPY . .
 ARG NEXT_PUBLIC_SHADOW_AGENT_API_BASE=http://localhost:8000
 ENV NEXT_PUBLIC_SHADOW_AGENT_API_BASE=$NEXT_PUBLIC_SHADOW_AGENT_API_BASE
 RUN npm run build
+RUN npm prune --omit=dev --ignore-scripts
 
 FROM node:22-alpine AS runtime
 WORKDIR /app

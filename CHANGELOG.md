@@ -23,7 +23,19 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
+### Fixed
+
+- Next.js 和 ESLint 配置同步升级到 `16.5.1`，修复旧版依赖公告导致的生产构建问题。
+- 重新生成前端锁文件，并在 Windows 全新安装时检查 Vitest 的原生依赖。
+- Python SDK 安装包采用标准许可证元数据，并附带 Apache-2.0 许可证原文。
+
 ### Added
+
+- 前端 CI 同时覆盖 Linux 和 Windows。依赖扫描每周运行，前端生产依赖的门禁覆盖中等及以上级别。
+- Docker Compose 发布验收会启动独立控制台、网关和本地模型替身，检查登录、托管密钥、流式请求、多轮工具调用、审批及审计记录。
+- 增加 24 条中英文良性请求的网关回归用例，覆盖六类常见任务的单轮和多轮版本。检测模型和阈值保持原样。
 
 - **前端单元测试，并接进 CI**（`vitest`，`npm test`）。**刻意不装 jsdom / testing-library**：
   组件能否渲染已由 CDP 截图覆盖，真正无人守的是**判定逻辑** —— 邮箱形状规则，以及那段
@@ -34,8 +46,7 @@
   升 5 意味着顺带升 `@types/node` —— 与 `next`/`react` 的锁定组合无关，是一次没必要的改动。
 - **Dependabot 配置**（`.github/dependabot.yml`）：pip（`/backend`）与 npm（`/frontend`）
   每周一 09:00 Asia/Shanghai，github-actions 每月。minor/patch **按生态分组成单个 PR**，
-  major 不进组；`next` / `eslint-config-next` / `react` / `react-dom` 显式 `ignore` ——
-  它们是**成组精确锁定**的，必须一起动并人工验证，不能被自动 PR 拆散。
+  `next` / `eslint-config-next` / `react` / `react-dom` 单独成组，合并前一起验证。
   ⚠️ 这只管版本 PR；**安全更新还需在仓库 Settings 中单独开启**，配置文件无法代替。
 - **性能门禁接进 CI，但按手动触发**（`workflow_dispatch` 上的 `perf-gate` job，配
   `backend/tests/test_ci_gates.py` 护栏）。`tools/perf_gate.py` 的判据是**相对的**
@@ -45,6 +56,7 @@
 
 ### Changed
 
+- 前端运行镜像在构建后移除开发依赖，使运行镜像和生产依赖审计的范围一致。
 - 表单判定逻辑从 `frontend/src/app/page.tsx` 抽到 `src/app/auth-logic.ts`，行为不变：
   原文的**嵌套三元**（正是「谎报注册已关闭」的载体）换成一个返回 `{tone, message}` 的纯函数，
   组件只负责渲染。同一份邮箱规则在后端 `app/utils.py::is_valid_email` 与

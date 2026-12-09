@@ -46,21 +46,18 @@ updates:
       - dependencies
       - frontend
     groups:
+      next-react:
+        patterns:
+          - next
+          - eslint-config-next
+          - react
+          - react-dom
       frontend-minor-and-patch:
         patterns:
           - "*"
         update-types:
           - minor
           - patch
-    ignore:
-      # `next` / `react` / `react-dom` / `eslint-config-next` are exact-pinned on
-      # purpose: the frontend was refreshed to 16.3.6 as a coherent set (the
-      # eslint config must move with `next`). Let Dependabot open one PR per
-      # version so the set can be adopted together instead of drifting apart.
-      - dependency-name: next
-      - dependency-name: eslint-config-next
-      - dependency-name: react
-      - dependency-name: react-dom
 
   - package-ecosystem: github-actions
     directory: /

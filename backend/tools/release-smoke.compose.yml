@@ -1,0 +1,35 @@
+# Used with the root docker-compose.yml and a separate Compose project.
+services:
+  backend:
+    ports: !override
+      - "127.0.0.1:18000:8000"
+    environment:
+      SHADOW_AGENT_CONSOLE_BOOTSTRAP_TOKEN: release-smoke-bootstrap
+      SHADOW_AGENT_ALLOWED_ORIGINS: http://127.0.0.1:13000
+      SHADOW_AGENT_CONSOLE_URL: http://127.0.0.1:13000
+      SHADOW_AGENT_PUBLIC_BASE_URL: http://127.0.0.1:18000
+      SHADOW_AGENT_UPSTREAM_BASE_URL: http://smoke-upstream:18080/v1
+      SHADOW_AGENT_UPSTREAM_API_KEY: ""
+      SHADOW_AGENT_UPSTREAM_MODEL: release-smoke-model
+      SHADOW_AGENT_ALLOW_SIMULATED_RESPONSES: "false"
+      SHADOW_AGENT_REDIS_URL: ""
+      SHADOW_AGENT_ALERT_WEBHOOK_URL: ""
+    depends_on:
+      smoke-upstream:
+        condition: service_healthy
+  frontend:
+    ports: !override
+      - "127.0.0.1:13000:3000"
+    build:
+      args:
+        NEXT_PUBLIC_SHADOW_AGENT_API_BASE: http://127.0.0.1:18000
+  smoke-upstream:
+    image: python:3.12-slim
+    command: ["python", "/release_smoke.py", "--serve-upstream", "--host", "0.0.0.0"]
+    volumes:
+      - ./backend/tools/release_smoke.py:/release_smoke.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/health', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
