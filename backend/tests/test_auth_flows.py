@@ -1,16 +1,14 @@
-"""Console auth flows, registration policy, and managed API key lifecycle.
-
-NOTE: registration tests depend on execution order — the session-scoped
-``admin_session`` fixture performs the ONLY bootstrap registration, and
-``test_register_requires_bootstrap_token`` must run before it is triggered
-(pytest default collection order guarantees this within this file).
-"""
+"""Console auth flows, registration policy, and managed API key lifecycle."""
 
 from __future__ import annotations
 
 import os
 
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from database import Base, get_db
 
 
 def _register(client: TestClient, email: str, password: str, headers: dict | None = None):
@@ -26,9 +24,20 @@ def test_bootstrap_status(client: TestClient):
     assert response.status_code == 200
 
 
-def test_register_requires_bootstrap_token(client: TestClient, unique_id: str):
-    """Must run before admin_session triggers the first bootstrap registration."""
-    response = _register(client, f"no-bootstrap-{unique_id}@example.com", "pass-123456")
+def test_register_requires_bootstrap_token(client: TestClient, unique_id: str, tmp_path, monkeypatch):
+    """Exercise a real empty database regardless of session fixture order."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'bootstrap.db'}")
+    Base.metadata.create_all(engine)
+
+    def empty_database():
+        with Session(engine) as session:
+            yield session
+
+    monkeypatch.setitem(client.app.dependency_overrides, get_db, empty_database)
+    try:
+        response = _register(client, f"no-bootstrap-{unique_id}@example.com", "pass-123456")
+    finally:
+        engine.dispose()
     assert response.status_code == 403
     assert response.json()["detail"]["error"] == "bootstrap_token_required"
 

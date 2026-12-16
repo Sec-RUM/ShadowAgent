@@ -151,6 +151,13 @@ def test_blocked_gateway_request_publishes_sse_event(
     assert latest["action_taken"] == "Blocked"
     assert latest["risk_score"] > 0
     assert latest["request_id"]
+    from database import SessionLocal
+    from models import InterceptLog
+
+    with SessionLocal() as db:
+        row = db.get(InterceptLog, latest["log_id"])
+        assert row is not None
+        assert (row.request_id, row.action_taken) == (latest["request_id"], latest["action_taken"])
 
 
 def test_sse_stream_filters_events_by_organization() -> None:

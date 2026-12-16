@@ -1,40 +1,12 @@
 @import "tailwindcss";
 
-/* ============================================================================
-   ShadowAgent Design System  ·  v2
-   ----------------------------------------------------------------------------
-   双主题：浅色 = 杂志编辑风（Editorial）/ 深色 = 精密仪器风（Instrument）
-   设计上下文与方向说明见仓库根 .impeccable.md
-
-   组织方式：语义 token 三段式
-     1) 尺度层（字体/字阶/间距/圆角/缓动）—— 主题无关，写在 @theme inline
-     2) 主题色板 —— 每主题给全量语义 token 赋值（OKLCH）
-     3) 兼容层 —— 把组件里历史遗留的硬编码 Tailwind 色类映射到语义 token
-
-   规范依据（四个 skill）：
-     · typeset / typography   → App UI 用「固定 rem 字阶」，不用 clamp 流体字阶
-     · color-and-contrast     → OKLCH；中性色带 0.01 品牌色偏（纯灰已死）；
-                                alpha 是设计气味，收敛到 focus ring 与交互态
-     · spatial-design         → 4pt 基准（4/8/12/16/24/32/48/64/96）
-     · motion-design / animate→ 100/300/500 规则；出场 ≈ 入场的 75%；
-                                只用指数缓动，禁 bounce/ease
-     · interaction-design     → 语义 z-index 阶梯；focus ring 2px + 2px 偏移
-   ========================================================================== */
-
-/* ---------------------------------------------------------------------------
-   1. 尺度层：主题无关的设计决策
-   ------------------------------------------------------------------------- */
+/* Shared type, spacing, motion and theme tokens. */
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
 
-  /* 字体：中文优先。拉丁用几何无衬线拉开与系统默认字体的差异，
-     中文回落到各平台高质量黑体。
-     注：Inter 系被 frontend-design 列入禁用清单（AI 味 + 中性过度），
-     此处改用 Outfit 作为拉丁主字（几何、开口大、小字号清晰），
-     未安装时按 Instrument Sans → system-ui 逐级回落，不引入任何网络字体。 */
   --font-sans:
-    "Outfit Variable", "Outfit", "Instrument Sans", "PingFang SC", "HarmonyOS Sans SC",
+    "Outfit Variable", "Outfit", "Instrument Sans", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC",
     "Source Han Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei",
     system-ui, -apple-system, "Segoe UI Variable Text", sans-serif;
   --font-mono:
@@ -121,32 +93,32 @@
 html[data-theme="dark"],
 html:not([data-theme]) {
   color-scheme: dark;
+  --backdrop: oklch(10% 0.024 258 / .72);
+  --chart-main: #40e2c6;
+  --chart-other: #8f9df4;
 
-  /* 画布：oklch(14% 0.012 264) ≈ #05070d 的着色版 */
-  --background: oklch(14.5% 0.012 264);
-  --foreground: oklch(95% 0.008 264);
+  --background: #080f1c;
+  --foreground: #eaf2ff;
   --page-bg-start: oklch(15.5% 0.014 264);
   --page-bg-mid: oklch(17.5% 0.018 262);
-  --page-bg-end: oklch(14.5% 0.012 264);
+  --page-bg-end: oklch(17.5% 0.018 252);
   --page-glow-a: oklch(72% 0.14 178 / 0.13);
   --page-glow-b: oklch(68% 0.12 236 / 0.07);
   --page-grid: oklch(70% 0.01 264 / 0.055);
   --selection-bg: oklch(72% 0.13 178);
   --selection-fg: oklch(18% 0.02 200);
 
-  /* 面板：靠亮度分层（solid，不再叠 alpha —— alpha 是设计气味） */
-  --panel-bg: oklch(20.5% 0.014 264);
-  --panel-bg-soft: oklch(18% 0.013 264);
-  --panel-bg-solid: oklch(19% 0.016 264);
-  --panel-hover-bg: oklch(23% 0.015 264);
-  --panel-border: oklch(38% 0.014 264);
-  --panel-border-soft: oklch(30% 0.013 264);
-  --panel-border-strong: oklch(48% 0.016 264);
+  --panel-bg: #101b2c;
+  --panel-bg-soft: #0d1828;
+  --panel-bg-solid: #0b1524;
+  --panel-hover-bg: #172940;
+  --panel-border: #263850;
+  --panel-border-soft: #1d3046;
+  --panel-border-strong: #435b75;
 
-  /* 阴影：深色主题用「光晕分层」而非投影 */
   --panel-shadow:
     0 1px 0 0 oklch(100% 0 0 / 0.045) inset,
-    0 12px 32px -12px oklch(0% 0 0 / 0.7),
+    0 6px 18px -10px oklch(0% 0 0 / 0.7),
     0 2px 8px -2px oklch(0% 0 0 / 0.5);
   --panel-shadow-soft:
     0 1px 0 0 oklch(100% 0 0 / 0.035) inset,
@@ -158,45 +130,45 @@ html:not([data-theme]) {
   --sidebar-shadow: 1px 0 0 0 oklch(38% 0.014 264);
 
   /* 表单 */
-  --field-bg: oklch(22% 0.014 264);
-  --field-focus-bg: oklch(24% 0.015 264);
-  --field-border: oklch(40% 0.015 264);
-  --field-border-strong: oklch(52% 0.016 264);
-  --divider: oklch(32% 0.013 264);
-  --divider-strong: oklch(42% 0.015 264);
+  --field-bg: #0c1728;
+  --field-focus-bg: #102034;
+  --field-border: #32465e;
+  --field-border-strong: #59728e;
+  --divider: #223247;
+  --divider-strong: #354a65;
 
   /* 文字：三级 + 强调。深底上的中灰必须提亮并显著拉开层级 */
-  --text-primary: oklch(95% 0.008 264);
-  --text-secondary: oklch(76% 0.014 264);
-  --text-muted: oklch(62% 0.016 264);
+  --text-primary: #eef5ff;
+  --text-secondary: #b0c2d9;
+  --text-muted: #92a7c1;
 
   /* 语义色（深底优化，高对比） */
   --tone-danger: oklch(70% 0.16 18);
   --tone-danger-text: oklch(79% 0.12 18);
-  --tone-danger-surface: oklch(46% 0.09 18);
+  --tone-danger-surface: #3a202e;
   --tone-warning: oklch(82% 0.14 75);
   --tone-warning-text: oklch(87% 0.12 82);
-  --tone-warning-surface: oklch(50% 0.08 75);
+  --tone-warning-surface: #372b20;
   --tone-success: oklch(76% 0.14 158);
   --tone-success-text: oklch(85% 0.11 158);
-  --tone-success-surface: oklch(45% 0.08 158);
+  --tone-success-surface: #10362f;
   --tone-info: oklch(74% 0.12 236);
-  --tone-info-text: oklch(82% 0.09 236);
-  --tone-info-surface: oklch(46% 0.07 236);
-  --tone-accent: oklch(78% 0.13 178);
-  --tone-accent-text: oklch(86% 0.1 178);
-  --tone-accent-surface: oklch(44% 0.07 178);
+  --tone-info-text: #8bd5ff;
+  --tone-info-surface: #112f4b;
+  --tone-accent: #3dd5bc;
+  --tone-accent-text: #64ecd7;
+  --tone-accent-surface: #0e363e;
 
   --accent-ink: oklch(86% 0.1 178);
   --accent-soft: oklch(78% 0.13 178);
-  --accent-solid: oklch(66% 0.12 178);
-  --accent-solid-hover: oklch(59% 0.115 178);
-  --accent-on-solid: oklch(19% 0.03 200);
+  --accent-solid: #43debf;
+  --accent-solid-hover: #6cebd1;
+  --accent-on-solid: #042320;
 
   /* 表面层级 */
-  --surface-raised: oklch(24% 0.015 264);
-  --surface-elevated: oklch(21% 0.014 264);
-  --surface-sunken: oklch(13% 0.012 264);
+  --surface-raised: #152437;
+  --surface-elevated: #122033;
+  --surface-sunken: #0a1423;
   --log-card-inner: oklch(18.5% 0.014 264);
 
   /* 浮层 */
@@ -223,9 +195,12 @@ html:not([data-theme]) {
    投影分两层（接触阴影 + 环境阴影）制造真实深度。 */
 html[data-theme="light"] {
   color-scheme: light;
+  --backdrop: oklch(18% 0.028 250 / .42);
+  --chart-main: oklch(55% 0.105 178);
+  --chart-other: oklch(65% 0.03 247);
 
   /* 画布：极浅的冷调纸色，不是灰白 */
-  --background: oklch(97.5% 0.004 264);
+  --background: oklch(97.6% 0.005 249);
   --foreground: oklch(24% 0.02 264);
   --page-bg-start: oklch(99.4% 0.002 264);
   --page-bg-mid: oklch(97.8% 0.005 264);
@@ -237,18 +212,18 @@ html[data-theme="light"] {
   --selection-fg: oklch(99% 0.005 178);
 
   /* 面板：白纸 + 明确边框（编辑风的「栏线」） */
-  --panel-bg: oklch(100% 0 0);
-  --panel-bg-soft: oklch(98.6% 0.004 264);
-  --panel-bg-solid: oklch(100% 0 0);
-  --panel-hover-bg: oklch(99.2% 0.004 264);
-  --panel-border: oklch(88% 0.01 264);
+  --panel-bg: oklch(99.9% 0.0005 248);
+  --panel-bg-soft: #f6f9fd;
+  --panel-bg-solid: oklch(99.9% 0.0005 248);
+  --panel-hover-bg: #f0f6fb;
+  --panel-border: #d9e2ee;
   --panel-border-soft: oklch(92.5% 0.008 264);
   --panel-border-strong: oklch(78% 0.014 264);
 
   /* 阴影：两层投影 = 接触阴影（紧、实）+ 环境阴影（远、散） */
   --panel-shadow:
     0 1px 2px 0 oklch(24% 0.02 264 / 0.05),
-    0 12px 28px -10px oklch(24% 0.02 264 / 0.11);
+    0 6px 16px -9px oklch(24% 0.02 264 / 0.11);
   --panel-shadow-soft:
     0 1px 2px 0 oklch(24% 0.02 264 / 0.04),
     0 6px 18px -8px oklch(24% 0.02 264 / 0.08);
@@ -259,8 +234,8 @@ html[data-theme="light"] {
   --sidebar-shadow: 1px 0 0 0 oklch(88% 0.01 264);
 
   /* 表单 */
-  --field-bg: oklch(100% 0 0);
-  --field-focus-bg: oklch(100% 0 0);
+  --field-bg: oklch(99.9% 0.0005 248);
+  --field-focus-bg: oklch(99.9% 0.0005 248);
   --field-border: oklch(86% 0.012 264);
   --field-border-strong: oklch(74% 0.016 264);
   --divider: oklch(91% 0.009 264);
@@ -269,7 +244,7 @@ html[data-theme="light"] {
   /* 文字：午夜蓝系，三级明确拉开（正文 24% → 次要 46% → 弱化 54%） */
   --text-primary: oklch(24% 0.02 264);
   --text-secondary: oklch(45% 0.018 264);
-  --text-muted: oklch(54% 0.018 264);
+  --text-muted: oklch(49% 0.021 251);
 
   /* 语义色（浅底优化，保证 4.5:1 以上） */
   --tone-danger: oklch(55% 0.19 18);
@@ -295,13 +270,13 @@ html[data-theme="light"] {
   --accent-on-solid: oklch(99% 0.004 178);
 
   /* 表面层级 */
-  --surface-raised: oklch(100% 0 0);
+  --surface-raised: oklch(99.9% 0.0005 248);
   --surface-elevated: oklch(99% 0.003 264);
   --surface-sunken: oklch(95.8% 0.006 264);
-  --log-card-inner: oklch(100% 0 0);
+  --log-card-inner: oklch(99.9% 0.0005 248);
 
   /* 浮层 */
-  --tooltip-bg: oklch(100% 0 0);
+  --tooltip-bg: oklch(99.9% 0.0005 248);
   --tooltip-border: oklch(87% 0.012 264);
   --tooltip-fg: oklch(24% 0.02 264);
   --tooltip-shadow:
@@ -343,18 +318,15 @@ html[data-theme="light"] .soc-shell .soc-card {
    ------------------------------------------------------------------------- */
 html {
   min-height: 100%;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
   overscroll-behavior-y: contain;
   scrollbar-gutter: stable;
+  background-color: var(--background);
 }
 
 body {
   min-height: 100dvh;
-  background:
-    radial-gradient(ellipse 80% 50% at 12% -8%, var(--page-glow-a), transparent 60%),
-    radial-gradient(ellipse 70% 45% at 92% 4%, var(--page-glow-b), transparent 58%),
-    linear-gradient(180deg, var(--page-bg-start) 0%, var(--page-bg-mid) 46%, var(--page-bg-end) 100%);
-  background-attachment: fixed;
+  background: var(--background);
   color: var(--foreground);
   font-family: var(--font-sans);
   font-size: var(--text-body);
@@ -367,34 +339,12 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
-/* 标题：编辑风靠字距收紧 + 字重拉开制造张力。
-   固定 rem 字阶 → 视口变化不产生字号漂移。 */
-h1 {
-  font-size: var(--text-display);
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1.06;
-}
-
-h2 {
-  font-size: var(--text-title);
-  font-weight: 650;
-  letter-spacing: -0.022em;
-  line-height: 1.12;
-}
-
-h3 {
-  font-size: var(--text-heading);
-  font-weight: 620;
-  letter-spacing: -0.016em;
-  line-height: 1.25;
-}
-
-h4 {
-  font-size: var(--text-subhead);
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  line-height: 1.35;
+@layer base {
+  h1, h2, h3, h4 { font-weight: 650; line-height: 1.24; letter-spacing: -.02em; }
+  h1 { font-size: var(--text-title); }
+  h2 { font-size: var(--text-heading); }
+  h3 { font-size: var(--text-subhead); }
+  h4 { font-size: var(--text-lead); }
 }
 
 /* CJK 正文：行高与字距按中文规范放宽。
@@ -405,13 +355,6 @@ h4 {
 :lang(zh) li {
   line-height: 1.75;
   letter-spacing: 0.02em;
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
 }
 
 p,
@@ -527,154 +470,31 @@ html:not([data-theme]) .grid-texture::before {
   opacity: 1;
 }
 
-/* ---- 按钮 ----------------------------------------------------------------
-   交互状态覆盖（interaction-design 八大状态）：
-   Default / Hover / Focus-visible / Active / Disabled 在基础类里给全；
-   Loading / Error / Success 由业务侧按需叠加。
-
-   统一 hover 语言（page.tsx 的 buttonClass() 也指向这里，双轨已合并）：
-   · hover：上浮 1px + 阴影抬升 —— 物理隐喻「可以拿起来」
-   · active：落回原位并轻微收缩 —— 「按下去」的触感
-   · disabled 用 :not(:disabled) 挡住全部位移态，不再有悬停反馈
-   transform 走合成层，不触发重排；reduced-motion 下由文末全局规则削平。 */
+/* Keep control geometry still under the pointer, especially for review actions. */
+.btn-primary, .btn-secondary, .btn-ghost, .btn-danger {
+  border: 1px solid transparent;
+  transition: color var(--dur-fast), background-color var(--dur-fast), border-color var(--dur-fast),
+              box-shadow var(--dur-fast), transform var(--dur-instant) var(--ease-out-quart);
+}
 .btn-primary {
-  position: relative;
-  overflow: hidden;
-  background: var(--accent-solid);
-  color: var(--accent-on-solid);
-  border: 1px solid transparent;
-  box-shadow: 0 1px 2px 0 oklch(0% 0 0 / 0.12);
-  /* 磁吸：--mag-x/y 由 page.tsx 的指针监听写入（±5px 封顶，仅鼠标、且
-     reduced-motion 关闭）。translate 是独立变换属性，与 :hover 的 transform
-     抬升、:active 的按压缩放自由叠加，互不覆盖。 */
-  translate: var(--mag-x, 0px) var(--mag-y, 0px);
-  transition: background var(--dur-fast) var(--ease-out-quart),
-              box-shadow var(--dur-fast) var(--ease-out-quart),
-              transform var(--dur-fast) var(--ease-out-quart),
-              translate 200ms var(--ease-out-quart);
+  background: var(--accent-solid); color: var(--accent-on-solid);
+  background-image: linear-gradient(135deg, #ffffff12, transparent 70%);
+  border-color: color-mix(in srgb, var(--accent-solid-hover), transparent 70%);
+  box-shadow: inset 0 1px 0 #ffffff24, 0 3px 9px -5px color-mix(in srgb, var(--accent-solid), transparent 45%);
 }
-
-/* 主按钮「光泽扫过」：一道高光斜条在 hover 进入时单次扫过。
-   静止态 translateX(-130%) 离屏、且不加 transition —— 离场瞬时归位，
-   高光在屏外，归位不可见，因此只呈现单方向的一次扫过，不往返。 */
-.btn-primary::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: linear-gradient(
-    105deg,
-    transparent 38%,
-    oklch(100% 0 0 / 0.24) 50%,
-    transparent 62%
-  );
-  transform: translateX(-130%);
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-solid-hover);
-  box-shadow: 0 10px 26px -6px oklch(45% 0.09 178 / 0.48);
-  transform: translateY(-2px);
-}
-
-.btn-primary:hover:not(:disabled)::after {
-  transform: translateX(130%);
-  transition: transform 520ms var(--ease-out-expo);
-}
-
-.btn-primary:active:not(:disabled) {
-  transform: translateY(0) scale(0.96);
-}
-
-/* 次按钮：描边，无填充 —— 解决「每个卡片底部都是满宽绿按钮」的噪音问题 */
-.btn-secondary {
-  background: var(--field-bg);
-  color: var(--text-primary);
-  border: 1px solid var(--panel-border);
-  transition: background var(--dur-fast) var(--ease-out-quart),
-              border-color var(--dur-fast) var(--ease-out-quart),
-              box-shadow var(--dur-fast) var(--ease-out-quart),
-              transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.btn-secondary:hover:not(:disabled) {
-  background: var(--panel-hover-bg);
-  border-color: var(--panel-border-strong);
-  box-shadow: 0 8px 20px -5px oklch(0% 0 0 / 0.34);
-  transform: translateY(-2px);
-}
-
-.btn-secondary:active:not(:disabled) {
-  transform: translateY(0) scale(0.96);
-}
-
-.btn-ghost {
-  background: transparent;
-  color: var(--text-secondary);
-  border: 1px solid transparent;
-  transition: background var(--dur-fast) var(--ease-out-quart),
-              color var(--dur-fast) var(--ease-out-quart),
-              transform var(--dur-fast) var(--ease-out-quart);
-}
-
-/* ghost 与 Tailwind 侧历史行为对齐：hover 用 surface-sunken（不是 panel-bg-soft） */
-.btn-ghost:hover:not(:disabled) {
-  background: var(--surface-sunken);
-  color: var(--text-primary);
-}
-
-.btn-ghost:active:not(:disabled) {
-  transform: scale(0.96);
-}
-
-/* 危险按钮：与 buttonClass() 的 danger 变体同源，仅描边加浓 + 轻微抬升 */
-.btn-danger {
-  background: var(--tone-danger-surface);
-  color: var(--tone-danger-text);
-  border: 1px solid color-mix(in oklab, var(--tone-danger) 35%, transparent);
-  transition: background var(--dur-fast) var(--ease-out-quart),
-              border-color var(--dur-fast) var(--ease-out-quart),
-              transform var(--dur-fast) var(--ease-out-quart);
-}
-
-.btn-danger:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--tone-danger) 14%, var(--tone-danger-surface));
-  border-color: color-mix(in oklab, var(--tone-danger) 60%, transparent);
-  box-shadow: 0 8px 20px -5px oklch(40% 0.12 18 / 0.4);
-  transform: translateY(-2px);
-}
-
-.btn-danger:active:not(:disabled) {
-  transform: translateY(0) scale(0.96);
-}
-
-/* ---- 鼠标跟随光斑（spotlight） --------------------------------------------
-   .spot 元素内有一枚 120px 径向光斑跟着指针走（--spot-x/y 由 page.tsx 的
-   全局 pointermove 监听写入，纯 CSS 变量，不走 React 状态）。
-   与按钮/导航/下拉触发器叠加，hover 时浮现 —— 「仪器面板被手电照到」的隐喻。
-   reduced-motion 下 opacity 仍生效（是状态不是动画），光斑位置即时跟随。 */
-.spot {
-  position: relative;
-  overflow: hidden;
-}
-
-.spot::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(
-    130px circle at var(--spot-x, 50%) var(--spot-y, 50%),
-    color-mix(in oklab, var(--tone-accent) 26%, transparent),
-    transparent 68%
-  );
-  opacity: 0;
-  transition: opacity var(--dur-fast) var(--ease-out-quart);
-}
-
-.spot:hover::before,
-.spot:focus-visible::before {
-  opacity: 1;
+.btn-primary:hover:not(:disabled) { background: var(--accent-solid-hover); box-shadow: 0 5px 16px -8px var(--accent-solid); }
+.btn-secondary { background: var(--field-bg); color: var(--text-primary); border-color: var(--panel-border); }
+.btn-secondary:hover:not(:disabled) { background: var(--panel-hover-bg); border-color: var(--panel-border-strong); }
+.btn-ghost { background: transparent; color: var(--text-secondary); }
+.btn-ghost:hover:not(:disabled) { background: var(--surface-sunken); color: var(--text-primary); }
+.btn-danger { background: var(--tone-danger-surface); color: var(--tone-danger-text); border-color: color-mix(in oklab, var(--tone-danger) 35%, transparent); }
+.btn-danger:hover:not(:disabled) { border-color: var(--tone-danger); }
+:is(.btn-primary,.btn-secondary,.btn-ghost,.btn-danger,.icon-control):active:not(:disabled) { transform: scale(.98); }
+:is(.btn-primary,.btn-secondary,.btn-ghost,.btn-danger):disabled { opacity: .55; }
+:is(.btn-primary,.btn-secondary,.btn-ghost,.btn-danger) > svg { flex-shrink: 0; }
+:where(.btn-primary,.btn-secondary,.btn-ghost,.btn-danger) > svg:not([class*="w-"]) { width: 17px; height: 17px; }
+@media (prefers-reduced-motion: reduce) {
+  :is(.btn-primary,.btn-secondary,.btn-ghost,.btn-danger,.icon-control):active:not(:disabled) { transform: none; }
 }
 
 /* ---- 告警呼吸脉冲（SOC 大屏专用） ------------------------------------------
@@ -722,65 +542,6 @@ html:not([data-theme]) .grid-texture::before {
 
 .chat-dot:nth-child(3) {
   animation-delay: -0.33s;
-}
-
-/* ---- 背景光斑视差 ----------------------------------------------------------
-   两枚页面级光斑随指针轻微漂移（--glow-mx/my ∈ [-1,1]，由同一个
-   pointermove 监听写入 html）。幅度刻意小（14px 内），是「页面活着」的
-   环境反馈，不是装饰动画；reduced-motion 下整体禁用（避免指针每帧跳变）。 */
-.page-glow {
-  will-change: transform;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .page-glow {
-    transform: translate(
-      calc(var(--glow-mx, 0) * 14px),
-      calc(var(--glow-my, 0) * 10px)
-    );
-    transition: transform 700ms var(--ease-out-quart);
-  }
-}
-
-/* ---- 滚动边缘毛玻璃幕帘（ScrollEdgeVeils） --------------------------------
-   内容滚动掠过视口上下边缘的「交界面」时施加高斯模糊：顶帘/底帘各一条
-   backdrop-blur 渐隐带（mask 让模糊强度沿边→内衰减，不是一条生硬的雾线）。
-   opacity 由组件按滚动位置直写（高频滚动不走 React 渲染），淡入淡出走
-   transition —— 只在状态翻转时插值一次，丝滑不抖。z 取 --z-sticky：
-   盖在内容上、低于下拉（240）与 toast（500）。 */
-.scroll-veil {
-  position: fixed;
-  top: 0;
-  right: 0;
-  pointer-events: none;
-  z-index: var(--z-sticky);
-  opacity: 0;
-  backdrop-filter: blur(var(--blur-glass-sm)) saturate(150%);
-  -webkit-backdrop-filter: blur(var(--blur-glass-sm)) saturate(150%);
-  transition: opacity 560ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: opacity;
-}
-
-.scroll-veil-top {
-  height: 4.5rem;
-  mask-image: linear-gradient(to bottom, #000 30%, transparent);
-  -webkit-mask-image: linear-gradient(to bottom, #000 30%, transparent);
-}
-
-.scroll-veil-bottom {
-  top: auto;
-  bottom: 0;
-  height: 3.5rem;
-  mask-image: linear-gradient(to top, #000 20%, transparent);
-  -webkit-mask-image: linear-gradient(to top, #000 20%, transparent);
-}
-
-/* lg+：app shell 左侧有 268px 的 sticky 侧栏，幕帘从侧栏右缘起（对齐
-   lg:grid-cols-[268px_minmax(0,1fr)]）；落地页无侧栏，不带修饰类即全宽。 */
-@media (min-width: 64rem) {
-  .scroll-veil-inset-sidebar {
-    left: 268px;
-  }
 }
 
 /* ---- 语义标签 ------------------------------------------------------------ */
@@ -853,14 +614,6 @@ html:not([data-theme]) .grid-texture::before {
   to {
     background-position: -20% 0;
   }
-}
-
-.smooth-transition {
-  transition: all var(--dur-base) var(--ease-out-expo);
-}
-
-.smooth-spring {
-  transition: transform var(--dur-base) var(--ease-out-quint);
 }
 
 /* ---------------------------------------------------------------------------

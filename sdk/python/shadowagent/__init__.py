@@ -6,16 +6,20 @@ risk analysis, and model listing. Blocked requests raise
 """
 
 from shadowagent.client import (
+    ApprovalUnavailableError,
     AsyncShadowAgentClient,
     ShadowAgentBlockedError,
     ShadowAgentClient,
     ShadowAgentError,
+    ToolAuthorization,
 )
 
 __all__ = [
+    "ApprovalUnavailableError",
     "AsyncShadowAgentClient",
     "ShadowAgentBlockedError",
     "ShadowAgentClient",
     "ShadowAgentError",
+    "ToolAuthorization",
 ]
 __version__ = "0.4.1"

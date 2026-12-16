@@ -15,6 +15,9 @@ Usage::
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -51,10 +54,27 @@ class ShadowAgentBlockedError(ShadowAgentError):
         return str(self.decision.get("reason", ""))
 
 
-def _handle_response(response: httpx.Response) -> Any:
+class ApprovalUnavailableError(ShadowAgentError):
+    """The approval could not be consumed (HTTP 409). Do not dispatch."""
+
+
+@dataclass(frozen=True)
+class ToolAuthorization:
+    """A single dispatch decision. A pending request is false in a condition."""
+
+    authorized: bool
+    approval_id: str | None = None
+    expires_at: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.authorized
+
+
+def _raise_for_status(response: httpx.Response) -> None:
     if response.status_code == 403:
         try:
-            detail = response.json().get("detail") or {}
+            body = response.json()
+            detail = body.get("detail") if isinstance(body, dict) else {}
         except ValueError:
             detail = {}
         if not isinstance(detail, dict):
@@ -66,7 +86,28 @@ def _handle_response(response: httpx.Response) -> Any:
             f"Authentication failed (HTTP 401). Check your API key. Body: {response.text[:200]}"
         )
     response.raise_for_status()
-    return response.json()
+
+
+def _handle_response(response: httpx.Response) -> Any:
+    _raise_for_status(response)
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ShadowAgentError("Expected a JSON response from the gateway.") from exc
+
+
+def _tool_decision(response: httpx.Response) -> ToolAuthorization:
+    if response.status_code == 409:
+        raise ApprovalUnavailableError("Tool approval is unavailable (HTTP 409).")
+    body = _handle_response(response)
+    if isinstance(body, dict):
+        if response.status_code == 200 and body.get("authorized") is True:
+            return ToolAuthorization(True)
+        if response.status_code == 202 and body.get("authorized") is False:
+            approval_id, expires_at = body.get("approval_id"), body.get("expires_at")
+            if all(isinstance(value, str) and value.strip() for value in (approval_id, expires_at)):
+                return ToolAuthorization(False, approval_id, expires_at)
+    raise ShadowAgentError("Invalid tool authorization response. Do not dispatch.")
 
 
 class _BaseClient:
@@ -104,6 +145,18 @@ class _BaseClient:
 
     def _models_url(self) -> str:
         return f"{self._base_url}/api/v1/models"
+
+    def _tool_request(
+        self, tool_name: str, parameters: dict[str, Any], approval_id: str | None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"tool_name": tool_name, "parameters": parameters}
+        if approval_id is not None:
+            payload["approval_id"] = approval_id
+        return {
+            "url": f"{self._base_url}/api/v1/tools/authorize",
+            "headers": self._headers(),
+            "json": payload,
+        }
 
     def _chat_payload(
         self,
@@ -166,8 +219,8 @@ class ShadowAgentClient(_BaseClient):
     ) -> Any:
         """Send a chat completion through the security gateway.
 
-        Returns the completion dict, or the raw ``httpx.Response`` when
-        ``stream=True`` so callers can iterate SSE frames.
+        Returns a dict, or a buffered ``httpx.Response`` with ``stream=True``.
+        Use ``stream_chat()`` to read live events without buffering the body.
         Raises ``ShadowAgentBlockedError`` when the request is intercepted.
         """
         response = self._sync_client.post(
@@ -176,9 +229,29 @@ class ShadowAgentClient(_BaseClient):
             headers=self._headers(),
         )
         if stream:
-            response.raise_for_status()
+            _raise_for_status(response)
             return response
         return _handle_response(response)
+
+    @contextmanager
+    def stream_chat(
+        self, messages: list[dict[str, Any]], *, model: str | None = None, **params: Any
+    ) -> Iterator[httpx.Response]:
+        """Iterate response.iter_lines() inside a with block. Leaving closes the stream."""
+        with self._sync_client.stream(
+            "POST", self._chat_url(), headers=self._headers(),
+            json=self._chat_payload(messages, model, True, params),
+        ) as response:
+            if not response.is_success:
+                response.read()
+                _raise_for_status(response)
+            yield response
+
+    def authorize_tool(
+        self, tool_name: str, parameters: dict[str, Any], *, approval_id: str | None = None
+    ) -> ToolAuthorization:
+        """Check one dispatch using a managed client/gateway key. Never executes a tool."""
+        return _tool_decision(self._sync_client.post(**self._tool_request(tool_name, parameters, approval_id)))
 
     def analyze(
         self,
@@ -242,9 +315,30 @@ class AsyncShadowAgentClient(_BaseClient):
             headers=self._headers(),
         )
         if stream:
-            response.raise_for_status()
+            _raise_for_status(response)
             return response
         return _handle_response(response)
+
+    @asynccontextmanager
+    async def stream_chat(
+        self, messages: list[dict[str, Any]], *, model: str | None = None, **params: Any
+    ) -> AsyncIterator[httpx.Response]:
+        """Iterate response.aiter_lines() inside an async with block."""
+        async with self._async_client.stream(
+            "POST", self._chat_url(), headers=self._headers(),
+            json=self._chat_payload(messages, model, True, params),
+        ) as response:
+            if not response.is_success:
+                await response.aread()
+                _raise_for_status(response)
+            yield response
+
+    async def authorize_tool(
+        self, tool_name: str, parameters: dict[str, Any], *, approval_id: str | None = None
+    ) -> ToolAuthorization:
+        """Async counterpart of ShadowAgentClient.authorize_tool."""
+        response = await self._async_client.post(**self._tool_request(tool_name, parameters, approval_id))
+        return _tool_decision(response)
 
     async def analyze(
         self,

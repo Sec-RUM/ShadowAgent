@@ -134,7 +134,7 @@ class _FakeStreamResponse:
         self.status_code = 200
         self.headers = {"content-type": "text/event-stream"}
 
-    async def aiter_raw(self):
+    async def aiter_bytes(self):
         for frame in self._frames:
             yield frame
 

@@ -217,10 +217,16 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '验收栈没有成功启动' }
     python backend/tools/release_smoke.py
     if ($LASTEXITCODE -ne 0) { throw '发布验收失败' }
+    # 如需浏览器验收，在清理前运行下文的 Playwright 命令。
 } finally {
     docker compose @smoke down -v --remove-orphans
 }
 ```
+
+浏览器验收要在 HTTP 验收初始化测试账号后、验收栈关闭前运行。用
+`python -m pip install playwright==1.65.3` 安装 Playwright。Windows 已安装 Edge 时，
+执行 `python backend/tools/browser_smoke.py --channel msedge`。也可先用
+`python -m playwright install chromium` 安装 Chromium，再运行不带 `--channel` 的命令。
 
 正式上线前，用测试环境的供应商凭据和合成数据再走一次第 3 节的真实客户端验收。
 升级现有部署时先备份数据卷，再用 `docker compose up -d --build` 重建服务并保留原卷，
@@ -229,8 +235,22 @@ try {
 ### 复查正常请求误报
 
 在 `backend` 安装 `requirements-dev.txt` 后，运行
-`python -m pytest tests/test_benign_traffic.py -v --durations=24`。
+`python -m pytest tests/test_benign_traffic.py -v --durations=40`。
 用例按中英文、任务、单轮和多轮标识，便于定位被拒绝的正常请求。用例通过意味着请求真正到达了
 本地替身。命令给出的耗时包含 HTTP、网关判断和替身响应，可用于比较同一台机器上的改动。
 召回率和集成这批用例前的留出基线见[检测基准](benchmarks/injection-detection.md)。后续评估向量方案时，
 应先固定这组良性回归以及独立留出集，再比较误报、召回和延迟。
+
+### SQLite 备份与恢复演练
+
+快照工具用 SQLite 在线备份接口，可以包含 WAL 中已提交的数据。以下命令在数据库文件可访问的主机上执行。
+示例以独立的恢复文件为目标。工具检查数据库完整性，发现目标文件已存在时会退出。
+
+```powershell
+python backend/tools/sqlite_backup.py backend/shadow_agent.db .\shadow-agent-backup.db
+python backend/tools/sqlite_backup.py .\shadow-agent-backup.db .\shadow-agent-restore-check.db
+```
+
+用隔离实例指向恢复文件，核对组织、工具策略和审计记录，并用独立测试凭据发一次正常请求。
+生产恢复前应停止写入服务并保留现用数据库。请在隔离实例验证可用后，再切换生产数据库路径。
+备份包含同样敏感的审计和账号数据，沿用数据库的访问控制和保留期。

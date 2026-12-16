@@ -11,6 +11,7 @@ BACKEND = "http://127.0.0.1:18000"
 CONSOLE = "http://127.0.0.1:13000"
 MODEL = "release-smoke-model"
 BOOTSTRAP_TOKEN = "release-smoke-bootstrap"
+ACCOUNT = {"email": "release-smoke@example.test", "password": "Release-smoke-account-74"}
 OPENER = build_opener(ProxyHandler({}))
 
 
@@ -51,7 +52,7 @@ class FixtureUpstream(BaseHTTPRequestHandler):
                 "object": "chat.completion.chunk",
                 "choices": [{"index": 0, "delta": {"content": "Status: ready"}, "finish_reason": "stop"}],
             }
-            self.send_body("text/event-stream", f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            self.send_body("text/event-stream", f"data: {json.dumps(chunk)}\r\n\r\ndata: [DONE]\r\n\r\n".encode())
             return
 
         message = {"role": "assistant", "content": "Status: ready"}
@@ -117,13 +118,12 @@ def verify() -> None:
     with OPENER.open(preflight, timeout=10) as response:
         require(response.headers.get("Access-Control-Allow-Origin") == CONSOLE, "Console origin was not allowed")
 
-    account = {"email": "release-smoke@example.test", "password": "Release-smoke-account-74"}
     request(
         f"{api}/auth/register",
-        {"name": "Release Smoke", **account},
+        {"name": "Release Smoke", **ACCOUNT},
         headers={"X-Shadow-Agent-Bootstrap-Token": BOOTSTRAP_TOKEN},
     )
-    session = json.loads(request(f"{api}/auth/login", account))
+    session = json.loads(request(f"{api}/auth/login", ACCOUNT))
     admin = {"Authorization": f"Bearer {session['access_token']}"}
     key = json.loads(request(f"{api}/api-keys", {"name": "release-smoke", "role": "client"}, headers=admin))
     client = {"Authorization": f"Bearer {key['api_key']}"}
@@ -163,6 +163,18 @@ def verify() -> None:
     logs = json.loads(request(f"{api}/logs", headers=admin))
     require(any(item["request_id"] == request_id for item in logs["items"]), "No matching audit trail")
     print("PASS approval policy, review and request-linked audit trail", flush=True)
+
+    authorize = f"{api}/tools/authorize"
+    operation = {"tool_name": "read_summary", "parameters": {"chapter": 2}}
+    approval = json.loads(request(authorize, operation, headers=client, status=202))
+    operation["approval_id"] = approval["approval_id"]
+    request(authorize, operation, headers=client, status=409)
+    pending = json.loads(request(f"{api}/approvals?status=pending", headers=admin))
+    row = next(item for item in pending["items"] if item["request_id"] == approval["approval_id"])
+    request(f"{api}/approvals/{row['id']}/review", {"status": "approved"}, headers=admin)
+    require(json.loads(request(authorize, operation, headers=client))["authorized"], "Expected an execution grant")
+    request(authorize, operation, headers=client, status=409)
+    print("PASS one-time execution authorization", flush=True)
 
 
 if __name__ == "__main__":

@@ -72,7 +72,7 @@ def _assert_manageable(principal: Principal, policy: ToolPolicy) -> None:
 
 
 @router.get("")
-async def list_tool_policies(
+def list_tool_policies(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -84,14 +84,14 @@ async def list_tool_policies(
     )
     return {
         "items": [
-            _serialize_tool_policy(policy)
+            _serialize_tool_policy(policy, principal)
             for policy in policies
         ]
     }
 
 
 @router.post("")
-async def create_tool_policy(
+def create_tool_policy(
     payload: ToolPolicyUpsert,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -124,11 +124,11 @@ async def create_tool_policy(
     )
     db.commit()
     db.refresh(policy)
-    return {"item": _serialize_tool_policy(policy)}
+    return {"item": _serialize_tool_policy(policy, principal)}
 
 
 @router.put("/{policy_id}")
-async def update_tool_policy(
+def update_tool_policy(
     policy_id: int,
     payload: ToolPolicyUpsert,
     principal: Principal = Depends(require_admin),
@@ -160,11 +160,11 @@ async def update_tool_policy(
     )
     db.commit()
     db.refresh(policy)
-    return {"item": _serialize_tool_policy(policy)}
+    return {"item": _serialize_tool_policy(policy, principal)}
 
 
 @router.delete("/{policy_id}")
-async def delete_tool_policy(
+def delete_tool_policy(
     policy_id: int,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -192,7 +192,7 @@ async def delete_tool_policy(
 
 
 @router.post("/reset")
-async def reset_tool_policies(
+def reset_tool_policies(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -220,4 +220,4 @@ async def reset_tool_policies(
         .order_by(ToolPolicy.id.asc())
         .all()
     )
-    return {"items": [_serialize_tool_policy(policy) for policy in policies]}
+    return {"items": [_serialize_tool_policy(policy, principal) for policy in policies]}

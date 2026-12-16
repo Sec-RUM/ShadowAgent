@@ -33,6 +33,8 @@ def _load_env_file(path: Path) -> None:
 
 
 def load_local_env() -> None:
+    if os.getenv("SHADOW_AGENT_LOAD_LOCAL_ENV", "true").strip().lower() in {"0", "no", "false", "off"}:
+        return
     base_dir = Path(__file__).resolve().parent
     for candidate in (
         base_dir / ".env",

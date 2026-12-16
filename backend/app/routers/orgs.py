@@ -142,7 +142,7 @@ def _assert_can_act_on_roles(
 
 
 @router.post("")
-async def create_organization(
+def create_organization(
     payload: OrgCreateRequest,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -175,8 +175,8 @@ async def create_organization(
 
     org = Organization(slug=slug, name=payload.name.strip(), is_default=False)
     db.add(org)
-    db.commit()
-    db.refresh(org)
+    # Organization, creator membership and audit event must commit together.
+    db.flush()
 
     if creator_user_id is not None:
         db.add(
@@ -200,7 +200,7 @@ async def create_organization(
 
 
 @router.get("")
-async def list_organizations(
+def list_organizations(
     principal: Principal = Depends(require_client),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -229,7 +229,7 @@ async def list_organizations(
 
 
 @router.get("/{org_id}")
-async def get_organization(
+def get_organization(
     org_id: int,
     principal: Principal = Depends(require_client),
     db: Session = Depends(get_db),
@@ -256,7 +256,7 @@ async def get_organization(
 
 
 @router.patch("/{org_id}")
-async def update_organization(
+def update_organization(
     org_id: int,
     payload: OrgUpdateRequest,
     principal: Principal = Depends(require_org_admin),
@@ -279,7 +279,7 @@ async def update_organization(
 
 
 @router.delete("/{org_id}")
-async def delete_organization(
+def delete_organization(
     org_id: int,
     force: bool = False,
     principal: Principal = Depends(require_org_admin),
@@ -340,7 +340,7 @@ async def delete_organization(
 
 
 @router.get("/{org_id}/members")
-async def list_organization_members(
+def list_organization_members(
     org_id: int,
     principal: Principal = Depends(require_client),
     db: Session = Depends(get_db),
@@ -370,7 +370,7 @@ async def list_organization_members(
 
 
 @router.post("/{org_id}/members")
-async def add_organization_member(
+def add_organization_member(
     org_id: int,
     payload: OrgMemberAddRequest,
     principal: Principal = Depends(require_org_admin),
@@ -432,7 +432,7 @@ async def add_organization_member(
 
 
 @router.patch("/{org_id}/members/{user_id}")
-async def update_organization_member(
+def update_organization_member(
     org_id: int,
     user_id: int,
     payload: OrgMemberUpdateRequest,
@@ -496,7 +496,7 @@ async def update_organization_member(
 
 
 @router.delete("/{org_id}/members/{user_id}")
-async def remove_organization_member(
+def remove_organization_member(
     org_id: int,
     user_id: int,
     principal: Principal = Depends(require_org_admin),
@@ -551,7 +551,7 @@ async def remove_organization_member(
 
 
 @router.get("/{org_id}/sso")
-async def get_organization_sso(
+def get_organization_sso(
     org_id: int,
     principal: Principal = Depends(require_org_admin),
     db: Session = Depends(get_db),
@@ -566,7 +566,7 @@ async def get_organization_sso(
 
 
 @router.put("/{org_id}/sso")
-async def upsert_organization_sso(
+def upsert_organization_sso(
     org_id: int,
     payload: SsoUpsertRequest,
     principal: Principal = Depends(require_org_admin),
@@ -625,7 +625,7 @@ async def upsert_organization_sso(
 
 
 @router.delete("/{org_id}/sso")
-async def delete_organization_sso(
+def delete_organization_sso(
     org_id: int,
     principal: Principal = Depends(require_org_admin),
     db: Session = Depends(get_db),

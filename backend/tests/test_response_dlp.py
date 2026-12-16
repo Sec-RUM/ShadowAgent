@@ -441,3 +441,26 @@ def test_redaction_keeps_tool_argument_json_parsable(
     assert restored["path"] == "config.txt"
     assert "AKIAIOSFODNN7EXAMPLE" not in restored["content"]
     assert "[REDACTED:aws_access_key]" in restored["content"]
+
+
+@pytest.mark.parametrize("score,expected", [(0.74, None), (0.75, "medium"), (0.90, "high")])
+def test_console_alerts_follow_risk_order_and_link_to_stream(score, expected, monkeypatch):
+    from uuid import uuid4
+
+    from app.dlp import DlpMatch, ScanOutcome, _log_dlp_event
+    from database import SessionLocal
+    from models import AlertEvent, InterceptLog
+
+    events = []
+    monkeypatch.setattr("app.dlp.publish_event", events.append)
+    monkeypatch.setattr("app.dlp.enqueue_alert", lambda event: None)
+    request_id = str(uuid4())
+    outcome = ScanOutcome([DlpMatch("example", (0, 3), "example", score, "redact", "builtin")])
+    _log_dlp_event(
+        request_id=request_id, action_taken="Redacted", outcome=outcome, excerpt="example", details={}
+    )
+    with SessionLocal() as db:
+        alert = db.query(AlertEvent).filter_by(request_id=request_id).one_or_none()
+        assert (alert.severity if alert else None) == expected
+        assert db.get(InterceptLog, events[0]["log_id"]).request_id == request_id
+        assert events[0]["action_taken"] == "Redacted"

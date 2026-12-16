@@ -29,11 +29,11 @@ load_local_env()
 from app.audit import audit_log_executor
 from app.config import (
     _allowed_origins,
-    _upstream_proxy_enabled,
     _upstream_retry_max,
     _upstream_retry_unsafe,
     _upstream_trust_env,
     docs_urls,
+    proxy_mode,
 )
 from app.dlp import log_redact_mode
 from app.logging_setup import configure_logging
@@ -49,6 +49,7 @@ from app.routers import (
     policies,
     replays,
     rules,
+    tool_execution,
     tool_policies,
 )
 from app import sso
@@ -98,7 +99,7 @@ def _log_startup_posture() -> None:
         log_redact,
         "enabled" if _docs_url else "disabled",
         max_body_bytes() or "unlimited",
-        "proxy" if _upstream_proxy_enabled() else "simulated",
+        proxy_mode(),
         _upstream_retry_max(),
         "inherited" if _upstream_trust_env() else "ignored",
     )
@@ -213,6 +214,7 @@ app.include_router(rules.router)
 app.include_router(orgs.router)
 app.include_router(sso.router)
 app.include_router(gateway.router)
+app.include_router(tool_execution.router)
 app.include_router(metrics_router)
 
 init_database()
@@ -236,6 +238,6 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "shadow-agent-gateway",
-        "proxy_mode": "upstream" if _upstream_proxy_enabled() else "simulated",
+        "proxy_mode": proxy_mode(),
         "shared_state": shared_state_backend(),
     }

@@ -1,12 +1,6 @@
-// 验证套件（validation）域：演示场景执行 + 结果/历史归仓（阶段 2）。
-// selectedScenario 备忘录一并归仓（runValidationSuite 依赖其 label，且 page 的
-// 证据包/导出也读同一份）。纯助手（createInitialValidationResults 等）在 demo-scenarios。
-// loadScenarioIntoGateway / loadGatewaySample / resetGatewayForm / launchValidationPreset
-// 与网关表单强耦合，仍留在 page，通过本 hook 的 setSelectedScenarioId 复用状态。
-
-import { useCallback, useMemo, useState } from "react";
-import type { AnalyzeResponse, AppSettings, AuthSession, LocalDecision, Toast } from "../types";
-import type { GatewayResult } from "../gateway-types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AppSettings, AuthSession, LocalDecision, Toast } from "../types";
+import { inspectRequest, inspectionInput, type GatewayResult } from "../gateway-types";
 import {
   DEMO_SCENARIOS,
   DEFAULT_VALIDATION_SCENARIO_ID,
@@ -18,7 +12,7 @@ import {
   type ValidationRunRecord,
   type ValidationSuiteItem,
 } from "../demo-scenarios";
-import { apiSend, buildHeaders } from "../api-client";
+import { buildHeaders } from "../api-client";
 import { makeId, STORAGE_KEYS, writeStorage } from "../app-meta";
 import { asNumber, categoryLabel, formatTime } from "../components/ui-kit";
 
@@ -49,27 +43,26 @@ export function useValidation({
     [selectedScenarioId]
   );
 
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const reset = window.setTimeout(() => setValidationRunning(false), 0);
+    return () => {
+      window.clearTimeout(reset);
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [apiBaseUrl, authSession, settings.clientApiKey]);
+  const cancelValidation = () => {
+    pending.current?.abort();
+    pending.current = null;
+    setValidationRunning(false);
+    setValidationResults(createInitialValidationResults());
+  };
+
   const evaluateScenario = useCallback(
-    async (scenario: DemoScenario): Promise<ValidationSuiteItem> => {
-      let parameters: Record<string, unknown> | null = null;
-      try {
-        parameters = scenario.parameters.trim() ? (JSON.parse(scenario.parameters) as Record<string, unknown>) : null;
-      } catch {
-        return {
-          id: scenario.id,
-          label: scenario.label,
-          expectedOutcome: scenario.expectedOutcome,
-          actualOutcome: "error",
-          category: scenario.expectedCategory ?? "invalid_parameters",
-          riskScore: null,
-          status: "failed",
-          note: "场景参数 JSON 无法解析",
-        };
-      }
-
-      const localDecision = localInspect(scenario.prompt, scenario.externalContext, scenario.toolName, scenario.parameters);
-
+    async (scenario: DemoScenario, signal: AbortSignal): Promise<ValidationSuiteItem> => {
       if (!hasGatewayAccess) {
+        const localDecision = localInspect(scenario.prompt, scenario.externalContext, scenario.toolName, scenario.parameters);
         const actualOutcome = localDecision.allowed ? "allowed" : "blocked";
         return {
           id: scenario.id,
@@ -84,18 +77,9 @@ export function useValidation({
       }
 
       try {
-        const analyzeData = await apiSend<AnalyzeResponse & { detail?: unknown }>(
-          `${apiBaseUrl}/api/v1/analyze`,
-          "POST",
-          {
-            prompt: scenario.prompt,
-            external_context: scenario.externalContext || null,
-            tool_name: scenario.toolName || null,
-            parameters,
-          },
-          { headers: buildHeaders(settings, "client", true, authSession) }
+        const analyzeData = await inspectRequest(
+          apiBaseUrl, inspectionInput(scenario), buildHeaders(settings, "client", true, authSession), signal
         );
-
         const actualOutcome = analyzeData.decision === "blocked" ? "blocked" : "allowed";
         return {
           id: scenario.id,
@@ -123,12 +107,13 @@ export function useValidation({
         };
       }
     },
-    // 原实现 deps 不含 apiBaseUrl 与 localInspect（存量告警），行为不变地原样保留。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [authSession, hasGatewayAccess, settings]
+    [apiBaseUrl, authSession, hasGatewayAccess, localInspect, settings]
   );
 
   const runValidationSuite = useCallback(async () => {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
     setValidationRunning(true);
     setValidationResults(
       createInitialValidationResults().map((item) => ({
@@ -140,13 +125,16 @@ export function useValidation({
 
     const results: ValidationSuiteItem[] = [];
     for (const scenario of DEMO_SCENARIOS) {
-      const result = await evaluateScenario(scenario);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
+      const result = await evaluateScenario(scenario, signal);
+      if (pending.current !== controller) return;
       results.push(result);
       setValidationResults((current) =>
         current.map((item) => (item.id === result.id ? result : item))
       );
     }
 
+    pending.current = null;
     setValidationResults(results);
     setValidationRunning(false);
     const summary = summarizeValidationResults(results);
@@ -190,7 +178,7 @@ export function useValidation({
     setValidationResults,
     validationHistory,
     setValidationHistory,
-    evaluateScenario,
+    cancelValidation,
     runValidationSuite,
     restoreValidationRun,
   };

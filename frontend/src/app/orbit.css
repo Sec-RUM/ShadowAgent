@@ -1,0 +1,31 @@
+/* Shared vector mark and light paths. Only compositor transforms move. */
+.gateway-art {
+  position: relative;
+  isolation: isolate;
+  aspect-ratio: 1000 / 640;
+  pointer-events: none;
+  user-select: none;
+}
+.gateway-art canvas, .orbital-trace { position: absolute; width: 100%; height: 100%; inset: 0; }
+.gateway-art canvas {
+  mask-image: radial-gradient(ellipse 52% 54%, black 66%, transparent 100%);
+  animation: orbit-tide 12s ease-in-out alternate infinite;
+}
+.orbit-core {
+  position: absolute; width: 22.8%; aspect-ratio: 1; inset: 0; margin: auto; display: grid; place-items: center;
+  border-radius: 50%;
+  border: 1px solid #80ffed5c;
+  background:
+    radial-gradient(ellipse 70% 40% at 40% -8%, #d9fffc50, transparent),
+    linear-gradient(150deg, #63fff822, #061325ae 54%, #6378fa32);
+  box-shadow: 0 0 28px #35c1fa21, inset 0 0 12px #5efde632, inset 0 -10px 28px #0740b54d;
+}
+.orbit-core .brand-mark { height: 61%; width: 55%; margin: 0; color: #c8fff6; filter: drop-shadow(0 0 9px #25ffdf7a); }
+.orbit-core path + path { fill: #5dfce2; }
+.orbit-scan { transform-box: fill-box; transform-origin: center; animation: orbit-spin 18s linear infinite; }
+.orbit-scan.is-outer { animation-duration: 32s; animation-direction: reverse; }
+@keyframes orbit-spin { to { transform: rotate(1turn); } }
+@keyframes orbit-tide { from { transform: rotate(-3deg) scale(1.02); } to { transform: rotate(6deg) scale(1.06); } }
+@media (prefers-reduced-motion: reduce) {
+  .gateway-art canvas, .orbit-scan { animation: none; }
+}

@@ -48,7 +48,7 @@ def _name_taken(db: Session, principal: Principal, name: str, *, exclude_id: int
     )
     if exclude_id is not None:
         query = query.filter(SecurityPolicy.id != exclude_id)
-    return query.one_or_none() is not None
+    return query.first() is not None
 
 
 def _load_policy(db: Session, principal: Principal, policy_id: int) -> SecurityPolicy:
@@ -78,7 +78,7 @@ def _assert_manageable(principal: Principal, policy: SecurityPolicy) -> None:
 
 
 @router.get("")
-async def list_policies(
+def list_policies(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -90,14 +90,14 @@ async def list_policies(
     )
     return {
         "items": [
-            _serialize_policy(policy)
+            _serialize_policy(policy, principal)
             for policy in policies
         ]
     }
 
 
 @router.post("")
-async def create_policy(
+def create_policy(
     payload: SecurityPolicyUpsert,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -132,11 +132,11 @@ async def create_policy(
     )
     db.commit()
     db.refresh(policy)
-    return {"item": _serialize_policy(policy)}
+    return {"item": _serialize_policy(policy, principal)}
 
 
 @router.put("/{policy_id}")
-async def update_policy(
+def update_policy(
     policy_id: int,
     payload: SecurityPolicyUpsert,
     principal: Principal = Depends(require_admin),
@@ -170,11 +170,11 @@ async def update_policy(
     )
     db.commit()
     db.refresh(policy)
-    return {"item": _serialize_policy(policy)}
+    return {"item": _serialize_policy(policy, principal)}
 
 
 @router.delete("/{policy_id}")
-async def delete_policy(
+def delete_policy(
     policy_id: int,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -202,7 +202,7 @@ async def delete_policy(
 
 
 @router.post("/reset")
-async def reset_policies(
+def reset_policies(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -230,4 +230,4 @@ async def reset_policies(
         .order_by(SecurityPolicy.id.asc())
         .all()
     )
-    return {"items": [_serialize_policy(policy) for policy in policies]}
+    return {"items": [_serialize_policy(policy, principal) for policy in policies]}

@@ -104,12 +104,12 @@ export const ROLE_SHOWCASE_DEFINITIONS: RoleShowcaseDefinition[] = [
     id: "admin",
     label: "Admin",
     badge: "全链路运营",
-    description: "用于演示审批、策略、密钥和证据导出，适合评委查看完整闭环。",
+    description: "管理审批、策略、密钥和审计记录。",
     icon: ShieldCheck,
     tone: "border-[color-mix(in_oklab,var(--tone-danger)_28%,transparent)] bg-[var(--tone-danger-surface)] text-[var(--tone-danger-text)]",
     authHint: "控制台管理员登录，或签发 admin / security_admin 托管密钥。",
     judgeFocus: "看“攻击进入后如何被识别、拦截、留痕并复盘”的完整运营链路。",
-    suitableFor: "答辩演示、SOC 运维、安全管理员、策略维护人员。",
+    suitableFor: "安全运营人员和策略维护人员。",
     allowed: ["运行 /api/v1/analyze 与 /api/v1/chat/completions", "查看日志、审批、告警与回放", "签发、停用、删除托管密钥与调整策略"],
     restricted: ["不建议直接发给普通业务脚本", "不适合作为长期共享的接入身份"],
   },
@@ -153,18 +153,28 @@ export const floatingGlassMenuClass =
   "overflow-hidden rounded-[var(--radius-md)] border border-[var(--panel-border-strong)] bg-[var(--tooltip-bg)] p-1.5 shadow-[var(--tooltip-shadow)] backdrop-blur-[var(--blur-glass-lg)]";
 
 export function canUseStorage() {
-  return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
+  try {
+    return typeof window !== "undefined" && !!window.localStorage;
+  } catch {
+    return false;
+  }
 }
 
 export function writeStorage<T>(key: string, value: T) {
-  if (canUseStorage()) {
+  try {
+    if (!canUseStorage()) return false;
     window.localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
   }
 }
 
 export function removeStorage(key: string) {
-  if (canUseStorage()) {
-    window.localStorage.removeItem(key);
+  try {
+    if (canUseStorage()) window.localStorage.removeItem(key);
+  } catch {
+    // A blocked storage API must not prevent in-memory logout.
   }
 }
 
@@ -284,21 +294,33 @@ export function severityTick(severity: PolicyRule["severity"]) {
   return "bg-[var(--tone-success)]";
 }
 
+export function normalizeApiBase(value: string) {
+  const raw = value.trim();
+  if (!raw || /[?#\\\s]/.test(raw)) return null;
+  const relative = raw.startsWith("/") && !raw.startsWith("//");
+  if (!relative && !/^https?:\/\/[^/]/i.test(raw)) return null;
+  try {
+    const url = new URL(raw, "https://console.invalid");
+    if (url.username || url.password) return null;
+    const path = url.pathname.replace(/\/+$/, "");
+    if (/\/api\/v1$/i.test(path) || (relative && (!path || path.startsWith("//")))) return null;
+    return relative ? path : url.origin + path;
+  } catch {
+    return null;
+  }
+}
+
 export function sanitizeSettingsForStorage(settings: AppSettings): AppSettings {
-  // 关键：localStorage 里可能存着旧版本、被手改、或部分字段缺失的对象。
-  // 之前直接 {...settings} 会让缺失的 apiBase 变成 undefined，
-  // 然后 settings.apiBase.replace(...) 直接抛异常把整页打挂。
-  // 这里对每个字段做兜底，保证返回的一定是结构完整的 AppSettings。
-  const merged = { ...DEFAULT_SETTINGS, ...(settings ?? {}) };
+  const base = typeof settings?.apiBase === "string" ? normalizeApiBase(settings.apiBase) : null;
+  const interval = settings?.refreshInterval;
   return {
-    ...merged,
-    apiBase: typeof merged.apiBase === "string" && merged.apiBase.trim() ? merged.apiBase : DEFAULT_API_BASE,
-    themeMode:
-      merged.themeMode === "light" || merged.themeMode === "dark" ? merged.themeMode : "system",
-    refreshInterval:
-      Number.isFinite(merged.refreshInterval) && merged.refreshInterval > 0
-        ? merged.refreshInterval
-        : DEFAULT_SETTINGS.refreshInterval,
+    apiBase: base || DEFAULT_API_BASE,
+    themeMode: settings?.themeMode === "light" || settings?.themeMode === "dark" ? settings.themeMode : "system",
+    refreshInterval: Number.isSafeInteger(interval) && interval >= 10 && interval <= 3600
+      ? interval : DEFAULT_SETTINGS.refreshInterval,
+    autoRefresh: settings?.autoRefresh === true,
+    compactMode: settings?.compactMode === true,
+    desktopNotifications: settings?.desktopNotifications === true,
     adminApiKey: "",
     clientApiKey: "",
   };
@@ -345,11 +367,9 @@ export function makeId(prefix: string) {
 
 export function readStorage<T>(key: string, fallback: T): T {
   if (!canUseStorage()) return fallback;
-  const raw = window.localStorage.getItem(key);
-  if (!raw) return fallback;
-
   try {
-    return JSON.parse(raw) as T;
+    const raw = window.localStorage.getItem(key);
+    return raw ? JSON.parse(raw) as T : fallback;
   } catch {
     return fallback;
   }

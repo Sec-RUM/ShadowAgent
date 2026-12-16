@@ -356,6 +356,10 @@ def _apply_lightweight_migrations() -> None:
 
         if "approval_requests" in existing_tables:
             approval_columns = {column["name"] for column in inspector.get_columns("approval_requests")}
+            if "execution_binding" not in approval_columns:
+                connection.execute(text("ALTER TABLE approval_requests ADD COLUMN execution_binding VARCHAR(64)"))
+            if "execution_consumed_at" not in approval_columns:
+                connection.execute(text("ALTER TABLE approval_requests ADD COLUMN execution_consumed_at TIMESTAMP"))
             if "reviewed_by" not in approval_columns:
                 connection.execute(
                     text(
@@ -405,6 +409,18 @@ def _apply_org_tenancy_columns(connection, inspector, existing_tables) -> None:
         connection.execute(
             text(f"CREATE INDEX IF NOT EXISTS ix_{table}_org_id ON {table} (org_id)")
         )
+
+    if "security_policies" in existing_tables:
+        # Keep direct Python startup compatible with pre-Alembic databases.
+        # Create the replacement constraints before removing the global one.
+        from models import SecurityPolicy
+
+        for index in SecurityPolicy.__table__.indexes:
+            if index.name in {"uq_security_policy_org_name", "uq_security_policy_platform_name"}:
+                index.create(connection, checkfirst=True)
+        indexes = inspector.get_indexes("security_policies")
+        if any(index["name"] == "ix_security_policies_name" for index in indexes):
+            connection.execute(text("DROP INDEX ix_security_policies_name"))
 
     if "tool_policies" in existing_tables:
         # Replace the global tool_name unique index with the per-organization

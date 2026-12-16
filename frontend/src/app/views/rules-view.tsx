@@ -1,448 +1,230 @@
 "use client";
 
-// 自定义规则视图：前端单体拆解阶段 1，JSX 自 page.tsx renderRules 逐字搬出（AST 定位，零手抄）。
-// 状态与副作用仍归 page.tsx 所有（阶段 2 再归仓）；本组件纯展示 + 回调上抛。
+import { useState } from "react";
+import { ChevronRight, Download, FlaskConical, Plus, Regex, ScanText, ShieldCheck, Trash2, Upload } from "lucide-react";
+import { Editor, RecordsState, Refresh, Scope, SearchField } from "../components/admin-controls";
+import { Switch } from "../components/page-widgets";
+import { buttonClass, inputBase } from "../components/ui-kit";
+import { downloadJsonFile } from "../download";
+import { useRules } from "../hooks/use-rules";
+import type { AdminConnection } from "../hooks/use-admin-resource";
+import { actions, draftDefaults, kinds, parseRuleImport, ruleDraft, targets, validRuleRow, validTestResult } from "../rules";
+import type { CustomRuleDraft, CustomRuleItem, RuleTestResult, Toast } from "../types";
 
-import type { Dispatch, SetStateAction } from "react";
-import { Pencil, Play, Plus, RefreshCcw, Save, Trash2 } from "lucide-react";
-import { GlassSelect, type GlassSelectOption } from "../components/glass-select";
-import { RuleListSkeleton, Switch } from "../components/page-widgets";
-import { buttonClass, glassPanelClass, glassPanelMotionClass, inputBase } from "../components/ui-kit";
-import type { CustomRuleAction, CustomRuleDraft, CustomRuleItem, CustomRuleItemType, CustomRuleTarget, DlpStatusInfo, RuleTestResult } from "../types";
+type Operation = { kind: "edit"; row?: CustomRuleItem } | { kind: "delete"; row: CustomRuleItem }
+  | { kind: "import"; rules: CustomRuleDraft[]; filename: string };
+type ImportResult = { created: number; updated: number; skipped: string[] };
+const modes: Record<string, string> = { off: "已关闭", monitor: "监测", block: "阻断", redact: "脱敏" };
+const tones = { alert: "warning", block: "danger", redact: "info" };
 
-export function RulesView({
-  customRules,
-  customRulesError,
-  customRulesLoading,
-  deleteCustomRule,
-  dlpModeClass,
-  dlpStatus,
-  exportCustomRules,
-  importCustomRules,
-  loadCustomRules,
-  ruleActionClass,
-  ruleActionOptions,
-  ruleActionText,
-  ruleActionTick,
-  ruleBusyId,
-  ruleDraft,
-  ruleDraftOpen,
-  ruleEditingId,
-  ruleTargetOptions,
-  ruleTargetText,
-  ruleTestBusy,
-  ruleTestResult,
-  ruleTestText,
-  ruleTypeOptions,
-  setRuleDraft,
-  setRuleDraftOpen,
-  setRuleEditingId,
-  setRuleTestResult,
-  setRuleTestText,
-  submitCustomRule,
-  testCustomRule,
-  toggleCustomRule,
-}: {
-  customRules: CustomRuleItem[];
-  customRulesError: string;
-  customRulesLoading: boolean;
-  deleteCustomRule: (item: CustomRuleItem) => Promise<void>;
-  dlpModeClass: (mode: string) => string;
-  dlpStatus: DlpStatusInfo | null;
-  exportCustomRules: () => Promise<void>;
-  importCustomRules: (file: File) => Promise<void>;
-  loadCustomRules: (showFeedback?: boolean) => Promise<void>;
-  ruleActionClass: (action: string) => string;
-  ruleActionOptions: GlassSelectOption[];
-  ruleActionText: (action: string) => string;
-  ruleActionTick: (action: string) => string;
-  ruleBusyId: number | null;
-  ruleDraft: CustomRuleDraft;
-  ruleDraftOpen: boolean;
-  ruleEditingId: number | null;
-  ruleTargetOptions: GlassSelectOption[];
-  ruleTargetText: (target: string) => string;
-  ruleTestBusy: boolean;
-  ruleTestResult: RuleTestResult | null;
-  ruleTestText: string;
-  ruleTypeOptions: GlassSelectOption[];
-  setRuleDraft: Dispatch<SetStateAction<CustomRuleDraft>>;
-  setRuleDraftOpen: Dispatch<SetStateAction<boolean>>;
-  setRuleEditingId: Dispatch<SetStateAction<number | null>>;
-  setRuleTestResult: Dispatch<SetStateAction<RuleTestResult | null>>;
-  setRuleTestText: Dispatch<SetStateAction<string>>;
-  submitCustomRule: () => Promise<void>;
-  testCustomRule: () => Promise<void>;
-  toggleCustomRule: (item: CustomRuleItem, enabled: boolean) => Promise<void>;
+export function RulesView({ connection, addToast }: {
+  connection: AdminConnection;
+  addToast: (message: string, type?: Toast["type"]) => void;
 }) {
+  const { endpoint, list, rows, status, change, reload } = useRules(connection);
+  const [operation, setOperation] = useState<Operation | null>(null);
+  const [draft, setDraft] = useState(draftDefaults);
+  const [sample, setSample] = useState("");
+  const [result, setResult] = useState<RuleTestResult | null>(null);
+  const [search, setSearch] = useState("");
+  const [report, setReport] = useState<ImportResult | null>(null);
+  const [testing, setTesting] = useState(false);
+  const term = search.trim().toLowerCase();
+  const visible = rows.filter((row) => [row.name, row.pattern, row.description, targets[row.target]].join(" ").toLowerCase().includes(term));
+  const editable = rows.filter((row) => row.can_manage);
+  const open = (next: Operation) => {
+    setDraft(next.kind === "edit" && next.row ? ruleDraft(next.row) : draftDefaults);
+    setSample(""); setResult(null); change.clearError(); setOperation(next);
+  };
+  const update = (partial: Partial<CustomRuleDraft>) => {
+    setResult(null);
+    change.clearError();
+    setDraft((prev) => ({ ...prev, ...partial }));
+  };
+
+  const test = async () => {
+    setResult(null);
+    setTesting(true);
+    const reply = await change.submit<RuleTestResult>("POST", endpoint + "/test",
+      { draft: { ...draft, name: draft.name.trim() || "草稿" }, sample_text: sample }, validTestResult);
+    setResult(reply);
+    setTesting(false);
+  };
+  const chooseFile = async (file: File) => {
+    try {
+      if (file.size > 8 * 1024 * 1024) throw new Error("文件过大，请选择 8 MB 以内的 JSON 文件");
+      const rules = parseRuleImport(await file.text());
+      open({ kind: "import", rules, filename: file.name });
+    } catch (error) {
+      addToast(error instanceof Error ? error.message : "无法读取文件", "error");
+    }
+  };
+  const submit = async () => {
+    if (!operation) return;
+    if (operation.kind === "import") {
+      const summary = await change.submit<ImportResult>("POST", endpoint + "/import",
+        { mode: "merge", rules: operation.rules }, (value) =>
+          Number.isSafeInteger(value.created) && Number.isSafeInteger(value.updated)
+          && Array.isArray(value.skipped) && value.skipped.every((item) => typeof item === "string")
+          && value.created + value.updated + value.skipped.length === operation.rules.length);
+      if (!summary) return;
+      setReport(summary);
+    } else if (operation.kind === "delete") {
+      const removed = await change.submit<{ deleted: boolean; id: number }>(
+        "DELETE", endpoint + "/" + operation.row.id, undefined, (reply) => reply.deleted && reply.id === operation.row.id);
+      if (!removed) return;
+      addToast("规则已删除", "success");
+    } else {
+      const id = operation.row?.id;
+      const saved = await change.submit<{ item: CustomRuleItem }>(id ? "PUT" : "POST", id ? endpoint + "/" + id : endpoint,
+        draft, (reply) => validRuleRow(reply.item) && (!id || reply.item.id === id));
+      if (!saved) return;
+      addToast("规则已保存", "success");
+    }
+    setOperation(null);
+    await list.load();
+  };
+  const dlp = status.data;
+  const disabled = list.busy || !!list.error || !connection;
   return (
-    <div className="grid gap-5 2xl:grid-cols-[minmax(0,1fr)_minmax(320px,380px)]">
-      <section className="space-y-4">
-        <div className={`${glassPanelClass} ${glassPanelMotionClass} p-4 sm:flex sm:items-center sm:justify-between`}>
-          <div className="relative">
-            <h2 className="text-[length:var(--text-heading)] font-semibold text-[var(--text-primary)]">自定义检测规则</h2>
-            <p className="mt-1 text-[length:var(--text-body)] text-[var(--text-secondary)]">
-              规则由网关引擎实时执行：请求侧拦截可疑提示词，响应侧对模型输出做 DLP 脱敏。
-            </p>
+    <div className="manage-screen">
+      <div className="manage-toolbar">
+        <div className="tools-cluster">
+          <button type="button" className={buttonClass()} disabled={disabled || !editable.length}
+            title="导出已加载的可管理规则"
+            onClick={() => downloadJsonFile("shadow-agent-rules.json", { version: 1, exported_rules: editable.map(ruleDraft) })}>
+            <Download aria-hidden />导出 {editable.length || ""}
+          </button>
+          <label className={buttonClass() + " import-picker"}>
+            <Upload aria-hidden />导入
+            <input type="file" accept=".json,application/json" className="sr-only" disabled={disabled}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void chooseFile(file);
+              }} />
+          </label>
+        </div>
+        <button type="button" className={buttonClass("primary")} disabled={!connection} onClick={() => open({ kind: "edit" })}>
+          <Plus aria-hidden />新建规则
+        </button>
+      </div>
+
+      {report && <div className="notice scope-notice" role="status">
+        <span>导入完成 · 新增 {report.created}，更新 {report.updated}，跳过 {report.skipped.length}
+          {!!report.skipped.length && "（" + report.skipped.join("、") + "）"}</span>
+        <button type="button" className="text-action" onClick={() => setReport(null)}>关闭</button>
+      </div>}
+
+      <section className="surface-panel">
+        <div className="manage-intro">
+          <div className="admin-symbol"><ScanText aria-hidden /></div>
+          <div><h2>文本检测</h2><p>用关键词或正则表达式检查请求和模型输出。保存前可用样本文本试跑，导出只包含可管理的规则。</p></div>
+        </div>
+        <div className="manage-filters">
+          <SearchField value={search} onChange={setSearch} placeholder="搜索名称、表达式或检查范围" />
+          <span className="manage-count">{visible.length} 条记录</span>
+          <Refresh busy={list.busy || status.busy} onClick={() => void reload()} />
+        </div>
+        {list.error && !!rows.length && <p role="alert" className="notice is-error">刷新失败 · {list.error}。正在显示上次结果。</p>}
+        {!visible.length && <RecordsState error={list.error} busy={list.busy}
+          empty={search ? "没有匹配的规则" : "还没有自定义规则，可以从一条关键词开始。"} retry={() => void reload()} />}
+        {visible.map((row) => <div className="manage-row rule-row" key={row.id}>
+          <div className="row-identity">
+            <span className="row-emblem">{row.rule_type === "regex" ? <Regex aria-hidden /> : <ScanText aria-hidden />}</span>
+            <div>
+              <h3>{row.name}<small>{kinds[row.rule_type]}</small></h3>
+              <p title={row.pattern}><code>{row.pattern}</code></p>
+              {row.description && <p>{row.description}</p>}
+            </div>
           </div>
-          <div className="relative mt-3 flex flex-wrap gap-2 sm:mt-0">
-            <button
-              type="button"
-              onClick={() => {
-                setRuleDraftOpen((value) => !value);
-                setRuleEditingId(null);
-                setRuleTestResult(null);
-                setRuleDraft({
-                  name: "",
-                  description: "",
-                  rule_type: "regex",
-                  pattern: "",
-                  target: "prompt",
-                  action: "block",
-                  risk_score: 0.8,
-                  enabled: true,
-                });
-              }}
-              className={buttonClass("secondary")}
-            >
-              <Plus className="h-4 w-4" aria-hidden />
-              新增规则
-            </button>
-            <button type="button" onClick={() => void loadCustomRules(true)} className={buttonClass("secondary")}>
-              <RefreshCcw className="h-4 w-4" aria-hidden />
-              刷新
-            </button>
-            <button type="button" onClick={() => void exportCustomRules()} className={buttonClass("secondary")}>
-              导出
-            </button>
-            <label className={`${buttonClass("secondary")} cursor-pointer`}>
-              导入
-              <input
-                type="file"
-                accept="application/json"
-                className="hidden"
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (file) void importCustomRules(file);
-                }}
-              />
-            </label>
+          <div className="row-meta">
+            <span>{targets[row.target]} · 风险 {row.risk_score.toFixed(2)}</span>
+            <Scope org={row.org_id} editable={row.can_manage} />
+          </div>
+          <span className={"chip chip-" + (row.enabled ? tones[row.action] : "neutral")}>{row.enabled ? actions[row.action] : "已停用"}</span>
+          <div className="row-actions">
+            <button type="button" className="text-action" aria-label={(row.can_manage ? "编辑 " : "测试 ") + row.name}
+              onClick={() => open({ kind: "edit", row })}>{row.can_manage ? "编辑" : "测试"}<ChevronRight aria-hidden /></button>
+            {row.can_manage && <button type="button" className="icon-control danger-action" aria-label={"删除 " + row.name}
+              onClick={() => open({ kind: "delete", row })}><Trash2 aria-hidden /></button>}
+          </div>
+        </div>)}
+      </section>
+      <section className="surface-panel">
+        <div className="manage-intro">
+          <div className="admin-symbol"><ShieldCheck aria-hidden /></div>
+          <div><h2>输出防泄漏 · DLP</h2>
+            <p>{status.error || (dlp ? "当前模式为" + (modes[dlp.mode] || dlp.mode) + "，由网关环境变量控制。仅测试匹配无法验证实际处置结果。" : "正在读取网关配置…")}</p>
           </div>
         </div>
-
-        {ruleDraftOpen ? (
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void submitCustomRule();
-            }}
-            className={`${glassPanelClass} relative p-4`}
-          >
-            <div className="relative grid gap-3 md:grid-cols-2">
-              <label>
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">规则名称</span>
-                <input
-                  value={ruleDraft.name}
-                  onChange={(event) => setRuleDraft((current) => ({ ...current, name: event.target.value }))}
-                  className={inputBase}
-                  placeholder="例如：内部代号泄露防护"
-                />
-              </label>
-              <label>
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">匹配方式</span>
-                <GlassSelect
-                  value={ruleDraft.rule_type}
-                  onChange={(next) => setRuleDraft((current) => ({ ...current, rule_type: next as CustomRuleItemType }))}
-                  options={ruleTypeOptions}
-                  ariaLabel="规则匹配方式"
-                />
-              </label>
-              <label className="md:col-span-2">
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">
-                  {ruleDraft.rule_type === "regex" ? "正则表达式（不区分大小写）" : "关键词（子串匹配）"}
-                </span>
-                <input
-                  value={ruleDraft.pattern}
-                  onChange={(event) => setRuleDraft((current) => ({ ...current, pattern: event.target.value }))}
-                  className={`${inputBase} font-mono`}
-                  placeholder={ruleDraft.rule_type === "regex" ? "例如：INTERNAL[- ]PROJECT[- ]CODE[- ]\\d+" : "例如：PROJECT-XRAY"}
-                />
-              </label>
-              <label>
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">作用位置</span>
-                <GlassSelect
-                  value={ruleDraft.target}
-                  onChange={(next) => {
-                    const target = next as CustomRuleTarget;
-                    setRuleDraft((current) => ({
-                      ...current,
-                      target,
-                      action: target === "prompt" && current.action === "redact" ? "block" : current.action,
-                    }));
-                  }}
-                  options={ruleTargetOptions}
-                  ariaLabel="规则作用位置"
-                />
-              </label>
-              <label>
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">命中后动作</span>
-                <GlassSelect
-                  value={ruleDraft.action}
-                  onChange={(next) => setRuleDraft((current) => ({ ...current, action: next as CustomRuleAction }))}
-                  options={
-                    ruleDraft.target === "prompt"
-                      ? ruleActionOptions.filter((option) => option.value !== "redact")
-                      : ruleActionOptions
-                  }
-                  ariaLabel="命中后动作"
-                />
-              </label>
-              <label>
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">风险评分（{ruleDraft.risk_score.toFixed(2)}）</span>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={0.99}
-                  step={0.01}
-                  value={ruleDraft.risk_score}
-                  onChange={(event) => setRuleDraft((current) => ({ ...current, risk_score: Number(event.target.value) }))}
-                  className="h-10 w-full accent-[var(--tone-accent)]"
-                />
-              </label>
-              <label>
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">描述</span>
-                <input
-                  value={ruleDraft.description}
-                  onChange={(event) => setRuleDraft((current) => ({ ...current, description: event.target.value }))}
-                  className={inputBase}
-                  placeholder="这条规则防护什么（可选）"
-                />
-              </label>
-              <label className="md:col-span-2">
-                <span className="mb-2 block text-[length:var(--text-body)] text-[var(--text-secondary)]">测试样例文本（可选，保存前先试跑）</span>
-                <textarea
-                  value={ruleTestText}
-                  onChange={(event) => setRuleTestText(event.target.value)}
-                  className={`${inputBase} min-h-20 font-mono`}
-                  placeholder="粘贴一段提示词或模型输出，验证规则是否命中…"
-                />
-              </label>
-              <div className="flex flex-wrap items-center gap-2">
-                <button type="submit" disabled={ruleTestBusy} className={buttonClass("primary")}>
-                  <Save className="h-4 w-4" aria-hidden />
-                  {ruleEditingId !== null ? "保存修改" : "创建规则"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void testCustomRule()}
-                  disabled={ruleTestBusy}
-                  className={buttonClass("secondary")}
-                >
-                  <Play className="h-4 w-4" aria-hidden />
-                  测试规则
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRuleDraftOpen(false);
-                    setRuleEditingId(null);
-                    setRuleTestResult(null);
-                  }}
-                  className={buttonClass("secondary")}
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-            {ruleTestResult ? (
-              <div className="relative mt-4 rounded-[var(--radius-lg)] border border-[var(--panel-border)] bg-[var(--surface-raised)] p-4 text-[length:var(--text-body)]">
-                {ruleTestResult.matched ? (
-                  <>
-                    <p className="text-[var(--tone-success-text)]">命中 {ruleTestResult.match_count} 处：</p>
-                    <ul className="mt-2 space-y-1">
-                      {ruleTestResult.matches.map((match, index) => (
-                        <li key={index} className="font-mono text-[length:var(--text-micro)] text-[var(--text-secondary)]">
-                          <span className="mr-2 text-[var(--text-muted)]">[{match.span[0]}:{match.span[1]}]</span>
-                          {match.matched_text}
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                ) : (
-                  <p className="text-[var(--text-secondary)]">未命中：样例文本中没有匹配该模式的内容。</p>
-                )}
-              </div>
-            ) : null}
-          </form>
-        ) : null}
-
-        {customRulesError ? (
-          <div className={`${glassPanelClass} border-[color-mix(in_oklab,var(--tone-danger)_28%,transparent)] p-4 text-[length:var(--text-body)] text-[var(--tone-danger-text)]`}>{customRulesError}</div>
-        ) : null}
-
-        {customRulesLoading && customRules.length === 0 ? (
-          <RuleListSkeleton rows={5} />
-        ) : null}
-
-        {!customRulesLoading && customRules.length === 0 && !customRulesError ? (
-          <div className={`${glassPanelClass} px-6 py-10 text-center`}>
-            <p className="text-[length:var(--text-body)] font-medium text-[var(--text-primary)]">还没有自定义规则</p>
-            <p className="mt-1 text-[length:var(--text-caption)] text-[var(--text-muted)]">
-              点击「新增规则」创建第一条，或导入规则包。
-            </p>
-          </div>
-        ) : null}
-
-        {customRulesError && customRules.length === 0 ? (
-          <div role="alert" className={`${glassPanelClass} px-6 py-10 text-center`}>
-            <p className="text-[length:var(--text-body)] font-medium text-[var(--tone-danger-text)]">规则加载失败</p>
-            <p className="mt-1 text-[length:var(--text-caption)] text-[var(--text-muted)]">{customRulesError}</p>
-            <button type="button" onClick={() => void loadCustomRules(true)} className={`${buttonClass("secondary")} mt-3`}>
-              <RefreshCcw className="h-4 w-4" aria-hidden />
-              重试
-            </button>
-          </div>
-        ) : null}
-
-        {customRules.length > 0 ? (
-          <div className={`${glassPanelClass} overflow-hidden`}>
-            <div className="hidden grid-cols-[3px_minmax(0,2fr)_minmax(0,0.7fr)_minmax(0,0.8fr)_minmax(0,0.7fr)_auto_auto] items-center gap-x-4 border-b border-[var(--panel-border)] px-5 py-2 text-[length:var(--text-micro)] font-medium uppercase tracking-[0.08em] text-[var(--text-muted)] lg:grid">
-              <span aria-hidden />
-              <span>规则 / 匹配式</span>
-              <span>方式</span>
-              <span>作用位置</span>
-              <span>动作</span>
-              <span className="text-center">启用</span>
-              <span className="text-right">操作</span>
-            </div>
-            {customRules.map((rule) => {
-              const score = Number(rule.risk_score);
-              return (
-                <div
-                  key={rule.id}
-                  className="group grid grid-cols-[3px_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 border-b border-[var(--divider)] px-4 py-3.5 transition-colors duration-[var(--dur-fast)] ease-[var(--ease-out-quart)] last:border-b-0 hover:bg-[var(--surface-sunken)] sm:px-5 lg:grid-cols-[3px_minmax(0,2fr)_minmax(0,0.7fr)_minmax(0,0.8fr)_minmax(0,0.7fr)_auto_auto] lg:items-center lg:gap-x-4 lg:gap-y-0"
-                >
-                  <span
-                    aria-hidden
-                    className={`col-start-1 row-span-2 h-9 w-[3px] self-start rounded-full lg:row-span-1 lg:self-center ${
-                      rule.enabled ? ruleActionTick(String(rule.action)) : "bg-[var(--divider-strong)]"
-                    }`}
-                  />
-                  <div className="col-start-2 row-start-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-[length:var(--text-body)] font-medium text-[var(--text-primary)]">{rule.name}</h3>
-                      <span className={`${ruleActionClass(String(rule.action))}`}>{ruleActionText(String(rule.action))}</span>
-                      <span className="text-[length:var(--text-micro)] tabular-nums text-[var(--text-muted)]">风险 {score.toFixed(2)}</span>
-                    </div>
-                    <p className="mt-0.5 break-all font-mono text-[length:var(--text-micro)] leading-5 text-[var(--text-muted)]">{rule.pattern}</p>
-                    {rule.description ? (
-                      <p className="mt-0.5 line-clamp-1 text-[length:var(--text-micro)] text-[var(--text-secondary)]">{rule.description}</p>
-                    ) : null}
-                  </div>
-                  <span className="col-start-2 row-start-2 text-[length:var(--text-caption)] text-[var(--text-secondary)] lg:col-start-3 lg:row-start-1">
-                    {rule.rule_type === "keyword" ? "关键词" : "正则"}
-                  </span>
-                  <span className="col-start-3 row-start-2 text-right text-[length:var(--text-caption)] text-[var(--text-secondary)] lg:col-start-4 lg:row-start-1 lg:text-left">
-                    {ruleTargetText(String(rule.target))}
-                  </span>
-                  <div className="col-span-2 col-start-2 row-start-3 flex items-center gap-3 lg:col-span-1 lg:col-start-6 lg:row-start-1 lg:justify-center">
-                    <Switch label={`切换 ${rule.name}`} checked={rule.enabled} onChange={(value) => void toggleCustomRule(rule, value)} />
-                  </div>
-                  <div className="col-span-2 col-start-2 row-start-4 flex justify-end gap-1 lg:col-span-1 lg:col-start-7 lg:row-start-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRuleDraftOpen(true);
-                        setRuleEditingId(rule.id);
-                        setRuleTestResult(null);
-                        setRuleDraft({
-                          name: rule.name,
-                          description: rule.description,
-                          rule_type: (rule.rule_type === "keyword" ? "keyword" : "regex") as CustomRuleItemType,
-                          pattern: rule.pattern,
-                          target: String(rule.target) as CustomRuleTarget,
-                          action: String(rule.action) as CustomRuleAction,
-                          risk_score: Number(rule.risk_score),
-                          enabled: rule.enabled,
-                        });
-                      }}
-                      className="tap-target inline-flex items-center justify-center rounded-[var(--radius-xs)] p-1.5 text-[var(--text-muted)] transition-colors duration-[var(--dur-fast)] hover:bg-[var(--surface-raised)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--tone-accent)]"
-                      aria-label={`编辑规则 ${rule.name}`}
-                      title="编辑规则"
-                    >
-                      <Pencil className="h-4 w-4" aria-hidden />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void deleteCustomRule(rule)}
-                      disabled={ruleBusyId === rule.id}
-                      className="tap-target inline-flex items-center justify-center rounded-[var(--radius-xs)] p-1.5 text-[var(--text-muted)] transition-colors duration-[var(--dur-fast)] hover:bg-[var(--tone-danger-surface)] hover:text-[var(--tone-danger-text)] disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--tone-accent)]"
-                      aria-label={`删除规则 ${rule.name}`}
-                      title="删除规则"
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
-
+        {dlp && <details className="dlp-details">
+          <summary>{dlp.builtin_patterns.length} 类内置检测</summary>
+          {dlp.builtin_patterns.map((row, index) => <div key={index}>
+            <code>{row.type}</code><span>风险 {row.risk_score.toFixed(2)}</span>
+          </div>)}
+        </details>}
       </section>
 
-      <aside className="space-y-4">
-        <section className={`${glassPanelClass} ${glassPanelMotionClass} p-5`}>
-          <h2 className="relative text-[length:var(--text-heading)] font-semibold text-[var(--text-primary)]">响应侧 DLP 引擎</h2>
-          <p className="relative mt-2 text-[length:var(--text-body)] leading-6 text-[var(--text-secondary)]">
-            对模型输出做敏感数据扫描（AWS/GitHub/OpenAI/Slack/Google 密钥、JWT、私钥块、密钥赋值等）。
-          </p>
-          {dlpStatus ? (
-            <div className="relative mt-4 space-y-3">
-              <div className="flex items-center justify-between border-b border-[var(--divider)] pb-3">
-                <span className="text-[length:var(--text-body)] text-[var(--text-secondary)]">当前模式</span>
-                <span className={dlpModeClass(String(dlpStatus.mode))}>
-                  {dlpStatus.mode === "off"
-                    ? "已关闭"
-                    : dlpStatus.mode === "monitor"
-                      ? "monitor（只记录）"
-                      : dlpStatus.mode === "block"
-                        ? "block（阻断）"
-                        : "redact（脱敏）"}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-[length:var(--text-body)] text-[var(--text-secondary)]">内置检测模式</span>
-                <span className="text-[length:var(--text-body)] font-medium text-[var(--text-primary)]">{dlpStatus.builtin_patterns.length} 类</span>
-              </div>
-              <div className="space-y-1.5 pt-1">
-                {dlpStatus.builtin_patterns.map((pattern) => (
-                  <div key={pattern.type} className="flex items-center justify-between gap-3 text-[length:var(--text-micro)]">
-                    <span className="font-mono text-[var(--text-secondary)]">{pattern.type}</span>
-                    <span className="shrink-0 text-[var(--text-muted)]">风险 {pattern.risk_score.toFixed(2)}</span>
-                  </div>
-                ))}
-              </div>
-              <p className="pt-2 text-[length:var(--text-micro)] leading-5 text-[var(--text-muted)]">
-                通过环境变量 SHADOW_AGENT_RESPONSE_DLP_MODE 调整（off / monitor / redact / block）。
-              </p>
-            </div>
-          ) : (
-            <p className="relative mt-4 text-[length:var(--text-body)] text-[var(--text-muted)]">加载中…</p>
-          )}
-        </section>
-
-        <section className={`${glassPanelClass} ${glassPanelMotionClass} p-5`}>
-          <h2 className="relative text-[length:var(--text-heading)] font-semibold text-[var(--text-primary)]">编写建议</h2>
-          <ul className="relative mt-3 space-y-2 text-[length:var(--text-body)] leading-6 text-[var(--text-secondary)]">
-            <li>· 请求侧规则作用于完整会话文本与外部上下文，适合拦截内部代号、竞品关键词等。</li>
-            <li>· 响应侧规则参与 DLP 扫描，「脱敏」动作会把命中内容替换为 [REDACTED:规则名]。</li>
-            <li>· 正则不区分大小写，长度上限 512 字符；创建前先用测试面板试跑。</li>
-            <li>· 规则变更实时生效，全部改动会写入管理员审计日志。</li>
-          </ul>
-        </section>
-      </aside>
+      {operation?.kind === "edit" && <Editor title={!operation.row ? "新建规则" : operation.row.can_manage ? "编辑规则" : "测试共享规则"}
+        busy={change.busy} error={change.error} save={testing ? "正在测试…" : "保存规则"}
+        hideSubmit={!!operation.row && !operation.row.can_manage} onClose={() => setOperation(null)} onSubmit={submit}>
+        <fieldset className="rule-fields" disabled={!!operation.row && !operation.row.can_manage}>
+          <label>规则名称<input className={inputBase} value={draft.name} required data-initial-focus maxLength={128}
+            onChange={(e) => update({ name: e.target.value })} /></label>
+          <div className="edit-pair">
+            <label>匹配方式<select className={inputBase} value={draft.rule_type} onChange={(e) => update({ rule_type: e.target.value as CustomRuleDraft["rule_type"] })}>
+              {Object.entries(kinds).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+            <label>检查范围<select className={inputBase} value={draft.target}
+              onChange={(e) => update({ target: e.target.value as CustomRuleDraft["target"],
+                action: e.target.value === "prompt" && draft.action === "redact" ? "alert" : draft.action })}>
+              {Object.entries(targets).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+          </div>
+          <label>匹配内容<input className={inputBase + " font-mono"} value={draft.pattern} required maxLength={512}
+            placeholder={draft.rule_type === "keyword" ? "例如 内部草稿" : "Python 正则表达式"}
+            onChange={(e) => update({ pattern: e.target.value })} /></label>
+          <div className="edit-pair">
+            <label>命中动作<select className={inputBase} value={draft.action} onChange={(e) => update({ action: e.target.value as CustomRuleDraft["action"] })}>
+              {Object.entries(actions).map(([value, label]) =>
+                <option key={value} value={value} disabled={value === "redact" && draft.target === "prompt"}>{label}</option>)}
+            </select></label>
+            <label>风险评分<input className={inputBase} type="number" min={0} max={1} step="any" required value={Number.isNaN(draft.risk_score) ? "" : draft.risk_score}
+              onChange={(e) => update({ risk_score: e.target.valueAsNumber })} /></label>
+          </div>
+          {draft.target !== "prompt" && dlp?.mode === "off" && <div className="notice">当前网关已关闭输出检测，响应侧的匹配不会生效。</div>}
+          <label>说明（选填）<input className={inputBase} maxLength={4000} value={draft.description} onChange={(e) => update({ description: e.target.value })} /></label>
+          <div className="edit-toggle">启用规则<Switch label="启用规则" checked={draft.enabled} onChange={(enabled) => update({ enabled })} /></div>
+        </fieldset>
+        <div className="rule-test">
+          <label>样本文本<textarea className={inputBase} rows={2} maxLength={20000} value={sample} placeholder="仅发送到当前网关，建议使用虚构内容"
+            onChange={(e) => { setSample(e.target.value); setResult(null); change.clearError(); }} /></label>
+          <button type="button" className="text-action" disabled={!draft.pattern.trim() || !sample || change.busy} onClick={() => void test()}>
+            <FlaskConical aria-hidden />{testing ? "测试中…" : "测试匹配"}
+          </button>
+          {result && <div className="match-result" role="status">
+            <strong>{result.matched ? "命中 " + result.match_count + " 处" : "未命中"}</strong>
+            {result.matches.slice(0, 5).map(({ matched_text, span }, index) =>
+              <span key={index}><code>{matched_text || "空匹配"}</code> · {span.join("–")}</span>)}
+            {result.match_count > 5 && <small>仅展示前 5 处</small>}
+          </div>}
+        </div>
+      </Editor>}
+      {operation?.kind === "delete" && <Editor title="删除规则" destructive save="确认删除规则"
+        intro={"确定删除「" + operation.row.name + "」？删除后无法恢复。"} busy={change.busy}
+        error={change.error} onClose={() => setOperation(null)} onSubmit={submit} />}
+      {operation?.kind === "import" && <Editor title="合并规则" save="确认导入" busy={change.busy}
+        error={change.error} onClose={() => setOperation(null)} onSubmit={submit}
+        intro={operation.filename + " · " + operation.rules.length + " 条规则。可编辑的同名规则将被覆盖，其他规则保留。网关会跳过只读项和未通过校验的表达式。"}>
+        <ul className="rule-import">
+          {operation.rules.map((rule) => {
+            const existing = rows.find((row) => row.name === rule.name);
+            return <li key={rule.name}><span>{rule.name}</span>
+              <strong>{!existing ? "新增" : existing.can_manage ? "覆盖" : "跳过"}</strong></li>;
+          })}
+        </ul>
+      </Editor>}
     </div>
   );
 }

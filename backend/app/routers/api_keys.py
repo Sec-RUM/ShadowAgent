@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.audit import _record_admin_action
 from app.auth_helpers import _principal_label, _require_platform_role
+from app.monitoring import descending_page
 from app.schemas import ManagedApiKeyCreateRequest, ManagedApiKeyRotateRequest
 from app.serializers import (
     _resolve_managed_api_key_expiration,
     _serialize_managed_api_key,
 )
 from app.tenancy import (
+    ORG_ADMIN_ROLES,
     new_row_org_id,
     org_owned_query,
     require_org_admin,
 )
+from app.utils import utc_now
 from database import get_db
 from models import ManagedApiKey
 from security_controls import (
@@ -51,23 +53,28 @@ def _load_managed_api_key(
 
 
 @router.get("")
-async def list_managed_api_keys(
+def list_managed_api_keys(
     include_inactive: bool = True,
+    limit: int = 200,
+    cursor: str | None = Query(default=None, max_length=64),
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    query = org_owned_query(db, ManagedApiKey, principal).order_by(
-        ManagedApiKey.created_at.desc(),
-        ManagedApiKey.id.desc(),
-    )
+    query = org_owned_query(db, ManagedApiKey, principal)
     if not include_inactive:
         query = query.filter(ManagedApiKey.is_active.is_(True))
-    items = query.limit(200).all()
-    return {"items": [_serialize_managed_api_key(item) for item in items]}
+    items, next_cursor = descending_page(
+        query, ManagedApiKey.created_at, ManagedApiKey.id, limit, cursor, maximum=200
+    )
+    return {
+        "items": [_serialize_managed_api_key(item) for item in items],
+        "next_cursor": next_cursor,
+        "can_manage": principal.org_id is None or principal.org_role in ORG_ADMIN_ROLES,
+    }
 
 
 @router.post("")
-async def create_managed_api_key_endpoint(
+def create_managed_api_key_endpoint(
     payload: ManagedApiKeyCreateRequest,
     principal: Principal = Depends(require_org_admin),
     db: Session = Depends(get_db),
@@ -111,7 +118,7 @@ async def create_managed_api_key_endpoint(
 
 
 @router.post("/{api_key_id}/rotate")
-async def rotate_managed_api_key(
+def rotate_managed_api_key(
     api_key_id: int,
     payload: ManagedApiKeyRotateRequest,
     principal: Principal = Depends(require_org_admin),
@@ -145,7 +152,7 @@ async def rotate_managed_api_key(
 
 
 @router.post("/{api_key_id}/revoke")
-async def revoke_managed_api_key(
+def revoke_managed_api_key(
     api_key_id: int,
     principal: Principal = Depends(require_org_admin),
     db: Session = Depends(get_db),
@@ -165,13 +172,13 @@ async def revoke_managed_api_key(
 
 
 @router.post("/{api_key_id}/activate")
-async def activate_managed_api_key(
+def activate_managed_api_key(
     api_key_id: int,
     principal: Principal = Depends(require_org_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     item = _load_managed_api_key(db, principal, api_key_id)
-    if item.expires_at is not None and item.expires_at <= datetime.utcnow():
+    if item.expires_at is not None and item.expires_at <= utc_now():
         raise HTTPException(
             status_code=400,
             detail={
@@ -193,7 +200,7 @@ async def activate_managed_api_key(
 
 
 @router.delete("/{api_key_id}")
-async def delete_managed_api_key(
+def delete_managed_api_key(
     api_key_id: int,
     principal: Principal = Depends(require_org_admin),
     db: Session = Depends(get_db),

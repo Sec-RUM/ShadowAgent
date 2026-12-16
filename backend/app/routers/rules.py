@@ -79,7 +79,7 @@ def _assert_name_available(
     )
     if exclude_id is not None:
         query = query.filter(CustomRule.id != exclude_id)
-    if query.one_or_none() is not None:
+    if query.first() is not None:
         raise HTTPException(
             status_code=409,
             detail={
@@ -102,6 +102,11 @@ def _assert_manageable(principal: Principal, rule: CustomRule) -> None:
 
 
 def _apply_rule_fields(rule: CustomRule, payload: CustomRuleUpsert) -> None:
+    if not payload.name.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_name", "message": "A rule must have a name."},
+        )
     validate_rule_fields(
         rule_type=payload.rule_type,
         pattern=payload.pattern,
@@ -120,16 +125,16 @@ def _apply_rule_fields(rule: CustomRule, payload: CustomRuleUpsert) -> None:
 
 
 @router.get("")
-async def list_rules(
+def list_rules(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     rules = scoped_query(db, CustomRule, principal).order_by(CustomRule.id.asc()).all()
-    return {"items": [_serialize_custom_rule(rule) for rule in rules]}
+    return {"items": [_serialize_custom_rule(rule, principal) for rule in rules]}
 
 
 @router.get("/dlp-status")
-async def dlp_status(
+def dlp_status(
     principal: Principal = Depends(require_admin),
 ) -> dict[str, Any]:
     """Response-side DLP runtime status for the console."""
@@ -144,7 +149,7 @@ async def dlp_status(
 
 
 @router.post("")
-async def create_rule(
+def create_rule(
     payload: CustomRuleUpsert,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -157,11 +162,11 @@ async def create_rule(
     _record_admin_action(db, action="custom_rule_created", target=rule.name, principal=principal)
     db.commit()
     db.refresh(rule)
-    return {"item": _serialize_custom_rule(rule)}
+    return {"item": _serialize_custom_rule(rule, principal)}
 
 
 @router.put("/{rule_id}")
-async def update_rule(
+def update_rule(
     rule_id: int,
     payload: CustomRuleUpsert,
     principal: Principal = Depends(require_admin),
@@ -174,11 +179,11 @@ async def update_rule(
     _record_admin_action(db, action="custom_rule_updated", target=rule.name, principal=principal)
     db.commit()
     db.refresh(rule)
-    return {"item": _serialize_custom_rule(rule)}
+    return {"item": _serialize_custom_rule(rule, principal)}
 
 
 @router.delete("/{rule_id}")
-async def delete_rule(
+def delete_rule(
     rule_id: int,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -193,7 +198,7 @@ async def delete_rule(
 
 
 @router.post("/test")
-async def test_rule(
+def test_rule(
     payload: CustomRuleTestRequest,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -213,28 +218,17 @@ async def test_rule(
     else:
         draft = payload.draft
         assert draft is not None
-        validate_rule_fields(
-            rule_type=draft.rule_type,
-            pattern=draft.pattern,
-            target=draft.target,
-            action=draft.action,
-            risk_score=draft.risk_score,
-        )
-        rule = CustomRule(
-            name=draft.name.strip(),
-            description=draft.description,
-            rule_type=draft.rule_type,
-            pattern=draft.pattern.strip(),
-            target=draft.target,
-            action=draft.action,
-            risk_score=draft.risk_score,
-            enabled=draft.enabled,
-        )
+        rule = CustomRule()
+        _apply_rule_fields(rule, draft)
 
     pattern = _compiled_rule(rule.rule_type, rule.pattern)
     matches: list[dict[str, Any]] = []
+    match_count = 0
     if pattern is not None:
         for match in pattern.finditer(payload.sample_text):
+            match_count += 1
+            if match_count > 50:
+                continue
             matches.append(
                 {
                     "matched_text": match.group(0)[:200],
@@ -252,13 +246,13 @@ async def test_rule(
             "risk_score": float(rule.risk_score),
         },
         "matched": bool(matches),
-        "match_count": len(matches),
-        "matches": matches[:50],
+        "match_count": match_count,
+        "matches": matches,
     }
 
 
 @router.get("/export")
-async def export_rules(
+def export_rules(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -282,51 +276,63 @@ async def export_rules(
 
 
 @router.post("/import")
-async def import_rules(
+def import_rules(
     payload: CustomRuleImportRequest,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    if payload.mode == "replace":
-        replace_targets = (
-            db.query(CustomRule)
-            .filter(exact_org_filter(CustomRule, principal.org_id))
-            .all()
-        )
-        for rule in replace_targets:
-            db.delete(rule)
-
-    created = 0
+    # SessionLocal uses autoflush=False. Count pending inserts explicitly
+    # and validate the whole replacement before deleting any previous rows.
+    visible = db.query(CustomRule).filter(
+        org_scope_filter(CustomRule, principal.org_id)
+    ).all()
+    owned = {row.name: row for row in visible if can_manage_row(principal, row)}
+    shared = {row.name for row in visible if not can_manage_row(principal, row)}
+    replacing = payload.mode == "replace"
+    current_size = 0 if replacing else len(owned)
+    to_create: list[CustomRule] = []
     updated = 0
     skipped: list[str] = []
+    seen: set[str] = set()
     for item in payload.rules:
-        existing = (
-            db.query(CustomRule)
-            .filter(
-                org_scope_filter(CustomRule, principal.org_id),
-                CustomRule.name == item.name.strip(),
-            )
-            .one_or_none()
-        )
-        if existing is not None and payload.mode == "merge":
-            if not can_manage_row(principal, existing):
-                # Platform-shared rule: read-only for org admins.
-                skipped.append(item.name)
-                continue
-            try:
-                _apply_rule_fields(existing, item)
-                updated += 1
-            except HTTPException:
-                skipped.append(item.name)
+        name = item.name.strip()
+        duplicate = name in seen
+        seen.add(name)
+        existing = None if replacing else owned.get(name)
+        if duplicate or name in shared or (existing is None and current_size >= MAX_CUSTOM_RULES):
+            skipped.append(name)
             continue
+        rule = existing if existing is not None else CustomRule(org_id=new_row_org_id(principal))
         try:
-            _assert_rule_capacity(db, principal)
-            rule = CustomRule(org_id=new_row_org_id(principal))
             _apply_rule_fields(rule, item)
-            db.add(rule)
-            created += 1
-        except HTTPException:
-            skipped.append(item.name)
+        except HTTPException as exc:
+            if replacing or exc.status_code != 400:
+                raise
+            skipped.append(name)
+            continue
+        if existing is None:
+            current_size += 1
+            to_create.append(rule)
+        else:
+            updated += 1
+
+    if replacing:
+        if skipped:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "rule_replace_conflict",
+                    "message": "Replacement contains repeated or shared names, or exceeds the rule limit.",
+                    "skipped": skipped,
+                },
+            )
+        for row in owned.values():
+            db.delete(row)
+        # Free (org_id, name) before reinserting rows with the same names.
+        # Flush within this transaction so a later failure rolls it back.
+        db.flush()
+    db.add_all(to_create)
+    created = len(to_create)
 
     _record_admin_action(
         db,

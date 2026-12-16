@@ -24,11 +24,12 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.utils import utc_now
 from database import SessionLocal
 from models import AlertEvent, AuditLog, InterceptLog, ReplayRun
 
@@ -93,7 +94,7 @@ def _purge_table(db: Session, table_label: str, model: Any, timestamp_column: An
     if retention_days <= 0:
         return 0  # keep forever
 
-    cutoff = datetime.utcnow() - timedelta(days=retention_days)
+    cutoff = utc_now() - timedelta(days=retention_days)
     purged = 0
     for _ in range(_MAX_BATCHES_PER_CYCLE):
         expired_ids = [

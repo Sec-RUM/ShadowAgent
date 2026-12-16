@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 
+from app.utils import utc_now
 from database import SessionLocal
 from models import AlertEvent, AuditLog, InterceptLog, ReplayRun
 
 
 def _seed_log_rows(age_days: int, marker: str) -> None:
     """Insert one row per log table with the given age."""
-    old_timestamp = datetime.utcnow() - timedelta(days=age_days)
+    old_timestamp = utc_now() - timedelta(days=age_days)
     db = SessionLocal()
     try:
         db.add(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.approvals import APPROVAL_TTL
 from app.schemas import (
     AlertEventResponse,
     ApprovalRequestResponse,
@@ -14,7 +15,8 @@ from app.schemas import (
     SecurityPolicyResponse,
     ToolPolicyResponse,
 )
-from app.utils import _json_loads_safe, _utc_timestamp
+from app.tenancy import can_manage_row
+from app.utils import _json_loads_safe, _utc_timestamp, utc_now
 from models import (
     AlertEvent,
     ApprovalRequest,
@@ -24,10 +26,13 @@ from models import (
     SecurityPolicy,
     ToolPolicy,
 )
+from security_controls import Principal
 
 
-def _serialize_policy(policy: SecurityPolicy) -> dict[str, Any]:
+def _serialize_policy(policy: SecurityPolicy, principal: Principal) -> dict[str, Any]:
     return SecurityPolicyResponse(
+        org_id=policy.org_id,
+        can_manage=can_manage_row(principal, policy),
         id=policy.id,
         name=policy.name,
         blacklist_keyword=policy.blacklist_keyword,
@@ -39,8 +44,10 @@ def _serialize_policy(policy: SecurityPolicy) -> dict[str, Any]:
     ).model_dump()
 
 
-def _serialize_tool_policy(policy: ToolPolicy) -> dict[str, Any]:
+def _serialize_tool_policy(policy: ToolPolicy, principal: Principal) -> dict[str, Any]:
     return ToolPolicyResponse(
+        org_id=policy.org_id,
+        can_manage=can_manage_row(principal, policy),
         id=policy.id,
         tool_name=policy.tool_name,
         description=policy.description,
@@ -50,8 +57,10 @@ def _serialize_tool_policy(policy: ToolPolicy) -> dict[str, Any]:
     ).model_dump()
 
 
-def _serialize_custom_rule(rule: CustomRule) -> dict[str, Any]:
+def _serialize_custom_rule(rule: CustomRule, principal: Principal) -> dict[str, Any]:
     return CustomRuleResponse(
+        org_id=rule.org_id,
+        can_manage=can_manage_row(principal, rule),
         id=rule.id,
         name=rule.name,
         description=rule.description,
@@ -81,6 +90,9 @@ def _serialize_approval_request(item: ApprovalRequest) -> dict[str, Any]:
         details=_json_loads_safe(item.details, {}),
         reviewed_by=item.reviewed_by,
         review_comment=item.review_comment,
+        kind="tool_execution" if item.execution_binding else "review",
+        expires_at=_utc_timestamp(item.created_at + APPROVAL_TTL) if item.execution_binding else None,
+        consumed_at=_utc_timestamp(item.execution_consumed_at),
         created_at=_utc_timestamp(item.created_at) or "",
         updated_at=_utc_timestamp(item.updated_at) or "",
     ).model_dump()
@@ -142,4 +154,4 @@ def _resolve_managed_api_key_expiration(
         return None
     if expires_in_days is None:
         return fallback
-    return datetime.utcnow() + timedelta(days=expires_in_days)
+    return utc_now() + timedelta(days=expires_in_days)

@@ -251,6 +251,29 @@ def test_blocked_request_stores_redacted_prompt(
     assert "[REDACTED:openai_style_key]" in stored
 
 
+def test_gateway_warning_redacts_the_same_excerpt_as_storage(log_mode, caplog) -> None:
+    from fastapi import HTTPException
+    from app.audit import _raise_if_blocked
+    from database import SessionLocal
+    from security_engine import AuditDecision
+
+    log_mode("secrets")
+    decision = AuditDecision(
+        allowed=False, reason="fixture", risk_score=0.8, matched_rules=["fixture"],
+        category="prompt_injection",
+    )
+    with SessionLocal() as db, caplog.at_level(logging.WARNING, logger="shadow_agent.gateway"):
+        with pytest.raises(HTTPException) as failure:
+            _raise_if_blocked(
+                "pytest-redacted-warning", "prompt", decision, f"fixture {BARE_KEY}",
+                "example", "Prompt Injection", db,
+            )
+    assert failure.value.status_code == 403
+    assert "pytest-redacted-warning" in caplog.text
+    assert BARE_KEY not in caplog.text
+    assert "[REDACTED:openai_style_key]" in caplog.text
+
+
 def test_off_mode_is_what_actually_relaxes_the_stored_row(
     client: TestClient, client_headers: dict, log_mode
 ) -> None:

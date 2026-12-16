@@ -86,6 +86,13 @@ def _allow_simulated_responses() -> bool:
     }
 
 
+def proxy_mode() -> str:
+    """Describe routing without implying the upstream has been probed."""
+    if _upstream_proxy_enabled():
+        return "upstream"
+    return "simulated" if _allow_simulated_responses() else "unconfigured"
+
+
 def _upstream_timeout_seconds() -> float:
     raw_value = _env_text("SHADOW_AGENT_UPSTREAM_TIMEOUT_SECONDS")
     if not raw_value:

@@ -1,4 +1,4 @@
-# 影子智能体 Shadow Agent
+# ShadowAgent · Agent 运行时安全网关
 
 ![CI](https://github.com/Sec-RUM/ShadowAgent/actions/workflows/ci.yml/badge.svg)
 ![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=nextdotjs)
@@ -6,14 +6,30 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)
 
-**面向 LLM Agent 运行时的开源安全网关** —— 在你的应用与模型之间加一层低延迟、可审计的安全控制面，防御提示词注入、敏感数据外泄与工具调用越权，且**不改业务代码**（OpenAI SDK 换个 `base_url` 即接入）。
+ShadowAgent 在应用和模型之间检查输入与输出，记录风险事件，并为工具执行提供独立的授权接口。兼容 OpenAI Chat Completions，支持流式对话、按组织管理策略和请求级审计。
 
-```python
-from openai import OpenAI
+![ShadowAgent 安全总览，使用隔离环境中的示例数据](docs/screenshots/console-dark.png)
 
-client = OpenAI(base_url="http://127.0.0.1:8000/api/v1", api_key="sak_xxx.yyy")
-# 所有请求先过 Shadow Agent：注入被拦截(403)，正常请求透传给上游模型
+[登录界面](docs/screenshots/login-dark.png) · [手机布局](docs/screenshots/console-mobile.png) · [安全大屏](docs/screenshots/live-events.png) · [上线清单](docs/launch-checklist.md) · [Python SDK](sdk/python/README.md)
+
+## 本机体验
+
+在装有 Python 和 Docker Compose 的新检出目录中运行以下命令。默认使用模拟响应，无需提供模型密钥。
+
+```sh
+python backend/tools/init_local.py
+docker compose up -d --build --wait
 ```
+
+1. 打开 [控制台](http://127.0.0.1:3000)，选择注册。首次管理员注册时填写本机 `.env` 中的 `SHADOW_AGENT_CONSOLE_BOOTSTRAP_TOKEN`。
+2. 进入网关测试，先运行单次预检，再批量验证内置样例。默认预检不会调用模型或执行工具。
+3. 在密钥中心签发 Client 密钥。将应用的 OpenAI 兼容客户端地址设为 `http://127.0.0.1:8000/api/v1`。模型名称从 `GET /api/v1/models` 读取。
+
+初始化脚本拒绝覆盖已有的 `.env`。端口占用时，首次运行可追加 `--frontend-port 13000 --backend-port 18000`。停止演示可执行 `docker compose down`，保留数据卷。仅需浏览界面时，可在登录页选择本地验证数据。
+
+**工具授权**需要执行器接入 `POST /api/v1/tools/authorize`。收到 202 后等待审批，再携带原申请和相同参数重新核验。仅在 200 且明确获准时执行。一次性授权消费后不可重用，网关本身不会替应用运行工具。
+
+**上线前**请关闭模拟响应、配置真实上游、限制允许来源并完成数据库备份和迁移验收。详见[上线清单](docs/launch-checklist.md)。
 
 ## 它防什么
 
@@ -54,16 +70,11 @@ flowchart LR
     G -.->|"指标"| M["Prometheus<br/>/metrics"]
 ```
 
-## 快速开始
+## 开发与验证
 
-```powershell
-git clone https://github.com/Sec-RUM/ShadowAgent.git
-cd ShadowAgent
-Copy-Item .env.example .env    # 填入随机密钥（文件头有生成命令）
-docker compose up -d --build
-```
-
-打开 `http://localhost:3000` 进入控制台；5 分钟完整接入教程（含 OpenAI SDK / Python SDK / 裸 HTTP 三种方式与告警配置）见 **[docs/quickstart.md](./docs/quickstart.md)**。
+- 后端在 `backend/` 下安装 `requirements-dev.txt`，运行 `python -m pytest tests`。
+- 前端在 `frontend/` 下执行 `npm ci`、`npm run lint`、`npm test` 和 `npm run build`。
+- 升级既有数据库前先备份。策略名称改为组织内唯一，回退前需处理跨组织的重名策略。具体步骤见[后端指南](backend/README.md)。
 
 ## 文档
 

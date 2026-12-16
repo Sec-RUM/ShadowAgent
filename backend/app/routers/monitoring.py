@@ -4,20 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, AsyncIterator
+from datetime import datetime
+from typing import Annotated, Any, AsyncIterator
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
+from app.approvals import APPROVAL_TTL
 from app.audit import _record_admin_action
 from app.auth_helpers import _principal_label
 from app.events import subscribe, unsubscribe
-from app.schemas import ApprovalReviewRequest, InterceptLogResponse
+from app.monitoring import database_time, descending_page, event_summary
+from app.schemas import (
+    ApprovalReviewRequest,
+    EventSummary,
+    EventWindow,
+    InterceptLogResponse,
+    LogPage,
+)
 from app.semantic import semantic_status
 from app.serializers import _serialize_alert_event, _serialize_approval_request
 from app.tenancy import scoped_query
-from app.utils import _json_loads_safe, _utc_timestamp
+from app.utils import _json_loads_safe, _utc_timestamp, utc_now
 from database import get_db
 from models import AlertEvent, ApprovalRequest, InterceptLog
 from security_controls import Principal, require_admin
@@ -86,22 +96,50 @@ async def stream_security_events(
     )
 
 
-@router.get("/logs")
-async def list_intercept_logs(
-    limit: int = 20,
+@router.get("/logs/summary")
+def summarize_intercept_logs(
+    window: EventWindow = "24h",
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    safe_limit = max(1, min(limit, 100))
-    logs = (
-        scoped_query(db, InterceptLog, principal)
-        .order_by(InterceptLog.timestamp.desc(), InterceptLog.id.desc())
-        .limit(safe_limit)
-        .all()
-    )
+) -> EventSummary:
+    """Counts of recorded security events in a rolling UTC window, scoped like /logs."""
+    return event_summary(db, principal, window)
 
-    return {
-        "items": [
+
+@router.get("/logs")
+def list_intercept_logs(
+    limit: int = 20,
+    cursor: Annotated[str | None, Query(max_length=64)] = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    action: Annotated[str | None, Query(max_length=32)] = None,
+    threat_type: Annotated[str | None, Query(max_length=64)] = None,
+    request_id: Annotated[str | None, Query(max_length=96)] = None,
+    principal: Principal = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> LogPage:
+    """Newest first. All filters, including the half-open time range, compose."""
+    query = scoped_query(db, InterceptLog, principal)
+    if since is not None:
+        since = database_time(since)
+        query = query.filter(InterceptLog.timestamp >= since)
+    if until is not None:
+        until = database_time(until)
+        query = query.filter(InterceptLog.timestamp < until)
+    if since is not None and until is not None and since >= until:
+        raise HTTPException(422, detail="since must be earlier than until.")
+    if action:
+        query = query.filter(InterceptLog.action_taken == action)
+    if threat_type:
+        query = query.filter(InterceptLog.threat_type == threat_type)
+    if request_id:
+        query = query.filter(InterceptLog.request_id == request_id)
+
+    logs, next_cursor = descending_page(query, InterceptLog.timestamp, InterceptLog.id, limit, cursor)
+    items = []
+    for log in logs:
+        details = _json_loads_safe(log.details, {})
+        items.append(
             InterceptLogResponse(
                 id=log.id,
                 request_id=log.request_id or "",
@@ -109,30 +147,40 @@ async def list_intercept_logs(
                 threat_type=log.threat_type,
                 action_taken=log.action_taken,
                 original_prompt=log.original_prompt,
-                details=_json_loads_safe(log.details, {}),
-            ).model_dump()
-            for log in logs
-        ]
-    }
+                details=details if isinstance(details, dict) else {},
+            )
+        )
+    return LogPage(items=items, next_cursor=next_cursor)
 
 
 @router.get("/approvals")
-async def list_approval_requests(
+def list_approval_requests(
     status: str | None = None,
+    actionable_only: bool = False,
+    cursor: Annotated[str | None, Query(max_length=64)] = None,
+    limit: int = 100,
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    query = scoped_query(db, ApprovalRequest, principal).order_by(
-        ApprovalRequest.created_at.desc(),
-        ApprovalRequest.id.desc(),
-    )
+    query = scoped_query(db, ApprovalRequest, principal)
     if status:
         query = query.filter(ApprovalRequest.status == status)
-    return {"items": [_serialize_approval_request(item) for item in query.limit(100).all()]}
+    if actionable_only:
+        query = query.filter(
+            ApprovalRequest.status == "pending",
+            or_(ApprovalRequest.execution_binding.is_(None), ApprovalRequest.created_at > utc_now() - APPROVAL_TTL),
+        )
+    total = query.count()
+    rows, next_cursor = descending_page(query, ApprovalRequest.created_at, ApprovalRequest.id, limit, cursor)
+    return {
+        "items": [_serialize_approval_request(item) for item in rows],
+        "next_cursor": next_cursor,
+        "total": total,
+    }
 
 
 @router.post("/approvals/{approval_id}/review")
-async def review_approval_request(
+def review_approval_request(
     approval_id: int,
     payload: ApprovalReviewRequest,
     principal: Principal = Depends(require_admin),
@@ -148,18 +196,24 @@ async def review_approval_request(
             status_code=404,
             detail={"error": "approval_not_found", "message": "Approval request does not exist."},
         )
-    if item.status != "pending":
+    result = db.execute(
+        update(ApprovalRequest)
+        .where(ApprovalRequest.id == item.id, ApprovalRequest.status == "pending")
+        .values(
+            status=payload.status,
+            reviewed_by=_principal_label(principal, db),
+            review_comment=payload.review_comment.strip(),
+        )
+    )
+    if result.rowcount != 1:
         raise HTTPException(
             status_code=409,
             detail={
                 "error": "approval_already_reviewed",
-                "message": f"Approval request has already been {item.status}.",
+                "message": "Approval request has already been reviewed.",
             },
         )
 
-    item.status = payload.status
-    item.reviewed_by = _principal_label(principal, db)
-    item.review_comment = payload.review_comment.strip()
     _record_admin_action(
         db,
         action="approval_reviewed",
@@ -173,7 +227,7 @@ async def review_approval_request(
 
 
 @router.get("/alerts")
-async def list_alert_events(
+def list_alert_events(
     principal: Principal = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:

@@ -290,6 +290,7 @@ def _raise_if_blocked(
     if decision.allowed:
         return
 
+    safe_excerpt = redact_for_log(source_excerpt, max_chars=500)
     log_details = {
         "request_id": request_id,
         "layer": layer,
@@ -300,19 +301,18 @@ def _raise_if_blocked(
         "categories": decision.categories,
         "evidence": decision.evidence,
         "recommended_action": decision.recommended_action,
-        "source_excerpt": redact_for_log(source_excerpt, max_chars=500),
         **(details or {}),
+        "source_excerpt": safe_excerpt,
     }
-    db.add(
-        InterceptLog(
-            org_id=org_id,
-            request_id=request_id,
-            threat_type=threat_type,
-            action_taken="Blocked",
-            original_prompt=redact_for_log(original_prompt),
-            details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
-        )
+    entry = InterceptLog(
+        org_id=org_id,
+        request_id=request_id,
+        threat_type=threat_type,
+        action_taken="Blocked",
+        original_prompt=redact_for_log(original_prompt),
+        details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
     )
+    db.add(entry)
     _create_approval_request(
         request_id=request_id,
         decision=decision,
@@ -331,6 +331,8 @@ def _raise_if_blocked(
         db=db,
         org_id=org_id,
     )
+    db.flush()
+    log_id = entry.id
     db.commit()
 
     record_security_decision(layer=layer, threat_type=threat_type, action="Blocked")
@@ -343,7 +345,7 @@ def _raise_if_blocked(
         decision.category,
         decision.risk_score,
         decision.matched_rules,
-        source_excerpt[:200],
+        safe_excerpt[:200],
     )
     intercept_event = {
         "type": "intercept",
@@ -358,7 +360,7 @@ def _raise_if_blocked(
         "recommended_action": decision.recommended_action,
         "action_taken": "Blocked",
     }
-    publish_event(intercept_event)
+    publish_event({**intercept_event, "log_id": log_id})
     enqueue_alert(intercept_event)
     raise HTTPException(
         status_code=403,
@@ -416,16 +418,17 @@ def _log_semantic_monitor_event(
     }
     db = SessionLocal()
     try:
-        db.add(
-            InterceptLog(
-                org_id=org_id,
-                request_id=request_id,
-                threat_type=threat_label,
-                action_taken="Monitored",
-                original_prompt=redact_for_log(original_prompt),
-                details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
-            )
+        entry = InterceptLog(
+            org_id=org_id,
+            request_id=request_id,
+            threat_type=threat_label,
+            action_taken="Monitored",
+            original_prompt=redact_for_log(original_prompt),
+            details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
         )
+        db.add(entry)
+        db.flush()
+        log_id = entry.id
         db.commit()
     finally:
         db.close()
@@ -449,5 +452,5 @@ def _log_semantic_monitor_event(
         "recommended_action": decision.recommended_action,
         "action_taken": "Monitored",
     }
-    publish_event(monitor_event)
+    publish_event({**monitor_event, "log_id": log_id})
     enqueue_alert(monitor_event)

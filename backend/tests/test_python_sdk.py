@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,10 +16,12 @@ if str(_SDK_PATH) not in sys.path:
     sys.path.insert(0, str(_SDK_PATH))
 
 from shadowagent import (  # noqa: E402
+    ApprovalUnavailableError,
     AsyncShadowAgentClient,
     ShadowAgentBlockedError,
     ShadowAgentClient,
     ShadowAgentError,
+    ToolAuthorization,
 )
 
 BASE = "http://sdk-test.local"
@@ -141,8 +145,6 @@ def test_sdk_stream_returns_raw_response() -> None:
 
 
 def test_sdk_async_client() -> None:
-    import asyncio
-
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_CHAT_COMPLETION)
 
@@ -156,5 +158,107 @@ def test_sdk_async_client() -> None:
             assert result["choices"][0]["message"]["content"] == "ok"
             models = await client.models()
             assert models == []
+
+    asyncio.run(scenario())
+
+
+_PENDING = {"authorized": False, "approval_id": "request-1", "expires_at": "2026-12-01T01:15:00Z"}
+
+
+def test_authorize_tool_is_one_explicit_request_per_call() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/tools/authorize"
+        assert request.headers["authorization"] == "Bearer sak_test.secret"
+        calls.append(json.loads(request.content))
+        if len(calls) == 1:
+            return httpx.Response(202, json=_PENDING)
+        if len(calls) == 2:
+            return httpx.Response(200, json={"authorized": True})
+        return httpx.Response(409, json={"detail": {"error": "approval_unavailable"}})
+
+    with _client_with(handler) as client:
+        params = {"chapter": 2}
+        pending = client.authorize_tool("read_summary", params)
+        assert pending == ToolAuthorization(**_PENDING)
+        assert not pending and not pending.authorized
+        assert len(calls) == 1
+        granted = client.authorize_tool("read_summary", params, approval_id=pending.approval_id)
+        assert granted and granted.authorized
+        with pytest.raises(ApprovalUnavailableError):
+            client.authorize_tool("read_summary", params, approval_id=pending.approval_id)
+    expected = {"tool_name": "read_summary", "parameters": {"chapter": 2}}
+    redeem = {**expected, "approval_id": "request-1"}
+    assert calls == [expected, redeem, redeem]
+
+
+@pytest.mark.parametrize("status,body", [
+    (200, {"authorized": 1}), (200, {"authorized": "true"}), (200, []),
+    (200, {"authorized": False}), (202, {"authorized": True}), (202, {"authorized": False}),
+    (202, {**_PENDING, "expires_at": ""}), (201, {"authorized": True}), (204, None),
+])
+def test_tool_authorization_rejects_ambiguous_responses(status: int, body) -> None:
+    with _client_with(lambda req: httpx.Response(status, json=body)) as client:
+        with pytest.raises(ShadowAgentError):
+            client.authorize_tool("read_summary", {})
+
+
+@pytest.mark.parametrize("action", ["stream_chat", "chat", "authorize_tool"])
+def test_blocked_responses_are_consistent(action: str) -> None:
+    with _client_with(lambda req: httpx.Response(403, json={"detail": _BLOCKED_DETAIL})) as client:
+        with pytest.raises(ShadowAgentBlockedError) as exc:
+            if action == "stream_chat":
+                with client.stream_chat([]):
+                    pytest.fail("blocked stream opened")
+            elif action == "chat":
+                client.chat([], stream=True)
+            else:
+                client.authorize_tool("read_summary", {})
+    assert exc.value.request_id == _BLOCKED_DETAIL["request_id"]
+
+
+def test_sdk_stream_chat_does_not_buffer_and_closes_on_early_exit() -> None:
+    def tokens():
+        yield b"data: first\n\n"
+        raise AssertionError("client read past the first event")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["stream"] is True
+        return httpx.Response(200, content=tokens())
+
+    with _client_with(handler) as client:
+        with client.stream_chat([{"role": "user", "content": "hello"}]) as response:
+            assert next(response.iter_lines()) == "data: first"
+        assert response.is_closed
+
+
+def test_sdk_async_dispatch_and_live_stream() -> None:
+    async def tokens():
+        yield b"data: first\n\n"
+        raise AssertionError("client buffered the whole body")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/tools/authorize":
+            if "approval_id" in json.loads(request.content):
+                return httpx.Response(200, json={"authorized": True})
+            return httpx.Response(202, json=_PENDING)
+        if json.loads(request.content)["model"] == "blocked":
+            return httpx.Response(403, json={"detail": _BLOCKED_DETAIL})
+        return httpx.Response(200, content=tokens())
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            async with AsyncShadowAgentClient(BASE, api_key="test", http_client=http) as client:
+                pending = await client.authorize_tool("read_summary", {})
+                assert not pending
+                assert await client.authorize_tool("read_summary", {}, approval_id=pending.approval_id)
+                async with client.stream_chat([], model="example") as stream:
+                    assert await anext(stream.aiter_lines()) == "data: first"
+                assert stream.is_closed
+                with pytest.raises(ShadowAgentBlockedError):
+                    async with client.stream_chat([], model="blocked"):
+                        pytest.fail("blocked stream opened")
+            assert not http.is_closed
 
     asyncio.run(scenario())

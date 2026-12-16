@@ -7,6 +7,11 @@ import re
 from datetime import datetime, timezone
 
 
+def utc_now() -> datetime:
+    """UTC without tzinfo, matching the existing SQL DateTime columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _json_loads_safe(value: str, fallback):
     try:
         return json.loads(value)

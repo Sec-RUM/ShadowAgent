@@ -1,15 +1,10 @@
-// 认证（auth）域：登录/注册表单、bootstrap 状态、SSO 发起、演示身份、登出归仓（阶段 2）。
-// user / authSession / settings 是跨域会话根，仍由 page 持有并通过参数注入；
-// enterDemo / logout 需要重置的跨域状态（日志、托管密钥、网关结果、组织上下文）
-// 同样以 setter 参数注入 —— 与 useGateway 接收 localInspect 的既有模式一致。
-// handleAuth 的「网络层失败 → 后端不可达横幅」翻译保留在本 hook（它同时是 UI 语义）。
-
 import { useCallback, useState } from "react";
-import type { AuthSession, InterceptLog, ManagedApiKeyIssueState, ManagedApiKeyItem, OrgInfo, SessionUser, Toast } from "../types";
+import type { AuthSession, InterceptLog, OrgInfo, SessionUser, Toast } from "../types";
 import type { GatewayResult } from "../gateway-types";
 import { apiGet, detailText } from "../api-client";
 import { isValidEmailInput, type BootstrapStatus } from "../auth-logic";
 import { removeStorage, STORAGE_KEYS, writeStorage } from "../app-meta";
+import { previewEvents } from "../preview";
 import { asNumber } from "../components/ui-kit";
 
 export type AuthForm = {
@@ -26,23 +21,17 @@ export function useAuth({
   addToast,
   setAuthSession,
   setUser,
-  setLogs,
-  setManagedKeys,
-  setManagedKeyIssueState,
+  setDemoLogs,
   setGatewayResult,
   setOrgContext,
-  stampSampleLogs,
 }: {
   apiBaseUrl: string;
   addToast: (message: string, type?: Toast["type"]) => void;
   setAuthSession: (next: AuthSession | null) => void;
   setUser: (next: SessionUser | null) => void;
-  setLogs: (next: InterceptLog[]) => void;
-  setManagedKeys: (next: ManagedApiKeyItem[]) => void;
-  setManagedKeyIssueState: (next: ManagedApiKeyIssueState | null) => void;
+  setDemoLogs: (next: InterceptLog[]) => void;
   setGatewayResult: (next: GatewayResult | null) => void;
   setOrgContext: (next: { orgs: OrgInfo[]; activeOrgId: number | null; activeOrgRole: string | null }) => void;
-  stampSampleLogs: () => InterceptLog[];
 }) {
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [authForm, setAuthForm] = useState<AuthForm>({ name: "", email: "", password: "", confirmPassword: "", bootstrapToken: "", inviteToken: "" });
@@ -212,16 +201,12 @@ export function useAuth({
       role: "admin",
       createdAt: new Date().toISOString(),
     };
-    const stamped = stampSampleLogs();
     writeStorage(STORAGE_KEYS.session, demoUser);
-    writeStorage(STORAGE_KEYS.localLogs, stamped);
     removeStorage(STORAGE_KEYS.authSession);
     setAuthSession(null);
     setUser(demoUser);
-    setLogs(stamped);
-    setManagedKeys([]);
-    setManagedKeyIssueState(null);
-    addToast("已使用本地验证身份进入", "success");
+    setDemoLogs(previewEvents(Date.now()));
+    addToast("正在浏览本地演示数据", "success");
   };
 
   const logout = () => {
@@ -229,9 +214,9 @@ export function useAuth({
     removeStorage(STORAGE_KEYS.session);
     setAuthSession(null);
     setUser(null);
+    setDemoLogs([]);
+    setAuthForm({ name: "", email: "", password: "", confirmPassword: "", bootstrapToken: "", inviteToken: "" });
     setGatewayResult(null);
-    setManagedKeys([]);
-    setManagedKeyIssueState(null);
     setOrgContext({ orgs: [], activeOrgId: null, activeOrgRole: null });
     addToast("已退出登录", "info");
   };
@@ -255,7 +240,8 @@ export function useAuth({
         throw new Error("该组织未启用 SSO 登录，请使用邮箱密码登录或联系组织管理员。");
       }
       // login_url is a backend-relative path; the gateway owns discovery/PKCE.
-      window.location.href = `${apiBaseUrl}${data.login_url}`;
+      const destination = new URL(apiBaseUrl + data.login_url, window.location.origin);
+      window.location.assign(destination.href);
     } catch (error) {
       setSsoHint(error instanceof Error ? error.message : "SSO 登录发起失败");
       addToast(error instanceof Error ? error.message : "SSO 登录发起失败", "error");

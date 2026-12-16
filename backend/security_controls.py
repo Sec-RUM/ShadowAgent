@@ -14,7 +14,6 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 import jwt as pyjwt
@@ -23,6 +22,7 @@ from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.security.utils import get_authorization_scheme_param
 
+from app.utils import utc_now
 from database import SessionLocal
 from models import ConsoleUser, ManagedApiKey
 
@@ -636,12 +636,12 @@ def _verify_managed_api_key(request: Request, presented: str) -> Principal | Non
             return None
         if not api_key.is_active:
             raise _unauthorized("Managed API key is revoked.")
-        if api_key.expires_at is not None and api_key.expires_at <= datetime.utcnow():
+        if api_key.expires_at is not None and api_key.expires_at <= utc_now():
             raise _unauthorized("Managed API key has expired.")
         if not hmac.compare_digest(api_key.key_hash, _hash_managed_api_key(presented)):
             raise _unauthorized("Invalid API key.")
 
-        api_key.last_used_at = datetime.utcnow()
+        api_key.last_used_at = utc_now()
         api_key.last_used_by = _request_source_label(request)
         db.commit()
         return Principal(

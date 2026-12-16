@@ -1,9 +1,6 @@
-// 页面共享类型：前端单体拆解阶段 1 自 page.tsx 原样搬出（逐字未改）。
-// IconComponent 来自 ui-kit；视图组件与本文件相互独立，无运行时依赖。
-
 import type { IconComponent } from "./components/ui-kit";
 
-export type ViewKey = "chat" | "overview" | "metrics" | "logs" | "policies" | "rules" | "keys" | "orgs" | "gateway" | "settings" | "help";
+export type ViewKey = "chat" | "overview" | "metrics" | "logs" | "approvals" | "policies" | "rules" | "keys" | "orgs" | "gateway" | "settings" | "help";
 
 export type SessionUser = {
   id: string;
@@ -64,6 +61,7 @@ export type SsoHandoff = {
 
 export type InterceptLog = {
   id: number;
+  request_id?: string;
   timestamp: string;
   threat_type: string;
   action_taken: string;
@@ -113,10 +111,13 @@ export type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  incomplete?: boolean;
 };
 
 export type HealthState = {
   status: "unknown" | "checking" | "online" | "offline";
+  mode?: string;
+  sharedState?: string;
   message: string;
 };
 
@@ -130,8 +131,13 @@ export type LocalDecision = {
   recommendedAction?: string;
 };
 
-export type BackendPolicy = {
+export type ManagedRow = {
   id: number;
+  org_id: number | null;
+  can_manage: boolean;
+};
+
+export type BackendPolicy = ManagedRow & {
   name: string;
   blacklist_keyword: string;
   description: string;
@@ -141,8 +147,7 @@ export type BackendPolicy = {
   system_managed: boolean;
 };
 
-export type BackendToolPolicy = {
-  id: number;
+export type BackendToolPolicy = ManagedRow & {
   tool_name: string;
   description: string;
   allowed: boolean;
@@ -174,6 +179,9 @@ export type ApprovalItem = {
   details: Record<string, unknown>;
   reviewed_by: string;
   review_comment: string;
+  kind?: "review" | "tool_execution";
+  expires_at?: string | null;
+  consumed_at?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -232,16 +240,7 @@ export type CustomRuleTarget = "prompt" | "response" | "any";
 
 export type CustomRuleAction = "block" | "redact" | "alert";
 
-export type CustomRuleItem = {
-  id: number;
-  name: string;
-  description: string;
-  rule_type: CustomRuleItemType | string;
-  pattern: string;
-  target: CustomRuleTarget | string;
-  action: CustomRuleAction | string;
-  risk_score: number;
-  enabled: boolean;
+export type CustomRuleItem = ManagedRow & CustomRuleDraft & {
   created_at: string;
   updated_at: string;
 };
@@ -300,7 +299,7 @@ export type MetricsRouteRow = {
 
 export type ParsedMetrics = {
   totalRequests: number;
-  blockedRequests: number;
+  forbiddenRequests: number;
   serverErrors: number;
   clientErrors: number;
   latencySum: number;
@@ -312,7 +311,7 @@ export type ParsedMetrics = {
 export type MetricsHistoryPoint = {
   ts: number;
   totalRequests: number;
-  blockedRequests: number;
+  forbiddenRequests: number;
   serverErrors: number;
   latencySum: number;
   latencyCount: number;

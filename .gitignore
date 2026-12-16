@@ -88,7 +88,8 @@ _backup_modularization/
 _shots/_chromeprofile*/
 _shots/_cp*/
 _shots/_token.txt
-_shots/_*.png
+_shots/*.png
+backend/NUL
 _shots/_check_skill.py
 
 # 被取代的历史截图：v2/v3 展示的是重构前的旧设计，留在仓库会误导。

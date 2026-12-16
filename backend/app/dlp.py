@@ -39,6 +39,7 @@ logger = logging.getLogger("shadow_agent.dlp")
 
 DLP_MODES = ("off", "monitor", "redact", "block")
 _DLP_LAYER = "response_dlp"
+_SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2}
 _DLP_THREAT_TYPE = "Data Exfiltration"
 
 # (type, compiled pattern, risk score)
@@ -329,17 +330,16 @@ def _log_dlp_event(
             "dlp_summary": outcome.summary(),
             **details,
         }
-        db.add(
-            InterceptLog(
-                org_id=org_id,
-                request_id=request_id,
-                threat_type=_DLP_THREAT_TYPE,
-                action_taken=action_taken,
-                original_prompt=redact_for_log(excerpt),
-                details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
-            )
+        entry = InterceptLog(
+            org_id=org_id,
+            request_id=request_id,
+            threat_type=_DLP_THREAT_TYPE,
+            action_taken=action_taken,
+            original_prompt=redact_for_log(excerpt),
+            details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
         )
-        if severity >= severity_threshold:
+        db.add(entry)
+        if _SEVERITY_ORDER[severity] >= _SEVERITY_ORDER[severity_threshold]:
             db.add(
                 AlertEvent(
                     org_id=org_id,
@@ -353,6 +353,8 @@ def _log_dlp_event(
                     details=json.dumps(sanitize_json(log_details), ensure_ascii=False),
                 )
             )
+        db.flush()
+        log_id = entry.id
         db.commit()
     finally:
         db.close()
@@ -369,7 +371,7 @@ def _log_dlp_event(
         "recommended_action": "block" if outcome.should_block else "redact",
         "action_taken": action_taken,
     }
-    publish_event(event)
+    publish_event({**event, "log_id": log_id})
     enqueue_alert(event)
 
 

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.utils import utc_now
 from database import Base
 
 
@@ -19,20 +20,21 @@ class Organization(Base):
     """
 
     __tablename__ = "organizations"
+    __table_args__ = (UniqueConstraint("slug"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    slug: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )
 
@@ -59,7 +61,7 @@ class OrganizationMembership(Base):
     role: Mapped[str] = mapped_column(String(32), default="member", nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
     )
 
@@ -73,10 +75,11 @@ class SsoConnection(Base):
     """
 
     __tablename__ = "sso_connections"
+    __table_args__ = (UniqueConstraint("org_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     org_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("organizations.id"), nullable=False, unique=True, index=True
+        Integer, ForeignKey("organizations.id"), nullable=False, index=True
     )
     provider_name: Mapped[str] = mapped_column(String(128), nullable=False)
     client_id: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -88,13 +91,13 @@ class SsoConnection(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )
 
@@ -112,7 +115,7 @@ class InterceptLog(Base):
     )
     timestamp: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
@@ -129,7 +132,7 @@ class AuditLog(Base):
     org_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
     timestamp: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
@@ -142,10 +145,21 @@ class AuditLog(Base):
 
 class SecurityPolicy(Base):
     __tablename__ = "security_policies"
+    __table_args__ = (
+        Index("uq_security_policy_org_name", "org_id", "name", unique=True),
+        # SQL NULLs are distinct. Also protect the platform namespace.
+        Index(
+            "uq_security_policy_platform_name",
+            "name",
+            unique=True,
+            sqlite_where=text("org_id IS NULL"),
+            postgresql_where=text("org_id IS NULL"),
+        ).ddl_if(dialect=("sqlite", "postgresql")),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     org_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
-    name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
     blacklist_keyword: Mapped[str] = mapped_column(String(512), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     severity: Mapped[str] = mapped_column(String(32), default="medium", nullable=False)
@@ -159,7 +173,7 @@ class SecurityPolicy(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
     )
 
@@ -174,16 +188,12 @@ class ToolPolicy(Base):
 
     __tablename__ = "tool_policies"
     __table_args__ = (
-        UniqueConstraint("org_id", "tool_name", name="uq_tool_policy_org_tool"),
+        Index("uq_tool_policy_org_tool", "org_id", "tool_name", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     org_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
-    tool_name: Mapped[str] = mapped_column(
-        String(128),
-        nullable=False,
-        index=True,
-    )
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     allowed: Mapped[bool] = mapped_column(
         Boolean,
@@ -204,13 +214,13 @@ class ToolPolicy(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )
 
@@ -232,16 +242,18 @@ class ApprovalRequest(Base):
     details: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     reviewed_by: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     review_comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    execution_binding: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )
 
@@ -260,7 +272,7 @@ class AlertEvent(Base):
     details: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
@@ -280,7 +292,7 @@ class ReplayRun(Base):
     details: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
@@ -301,7 +313,7 @@ class CustomRule(Base):
 
     __tablename__ = "custom_rules"
     __table_args__ = (
-        UniqueConstraint("org_id", "name", name="uq_custom_rule_org_name"),
+        Index("uq_custom_rule_org_name", "org_id", "name", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -316,13 +328,13 @@ class CustomRule(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )
 
@@ -338,14 +350,14 @@ class ConsoleUser(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )
 
@@ -367,13 +379,13 @@ class ManagedApiKey(Base):
     last_used_by: Mapped[str] = mapped_column(String(128), default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False,
         index=True,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False,
     )

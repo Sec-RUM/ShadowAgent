@@ -1,180 +1,85 @@
-// 运行状态（metrics）域：状态 + 采集循环 + Prometheus 解析全部归仓（阶段 2）。
-// 纯解析函数（parseMetricLabels / parsePrometheusText）无副作用，可直接被单测覆盖。
-
-import { useCallback, useEffect, useState } from "react";
-import type { AppSettings, AuthSession, MetricsHistoryPoint, MetricsRouteRow, ParsedMetrics, Toast, ViewKey } from "../types";
-import { buildHeaders } from "../api-client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { MetricsHistoryPoint, ParsedMetrics, Toast } from "../types";
+import { parsePrometheusText } from "../metrics";
+import type { AdminConnection } from "./use-admin-resource";
 
 const METRICS_HISTORY_LIMIT = 60;
-
-function parseMetricLabels(raw: string): Record<string, string> {
-  const labels: Record<string, string> = {};
-  const labelPattern = /(\w+)="((?:[^"\\]|\\.)*)"/g;
-  let match = labelPattern.exec(raw);
-  while (match !== null) {
-    labels[match[1]] = match[2].replace(/\\(.)/g, "$1");
-    match = labelPattern.exec(raw);
-  }
-  return labels;
-}
-
-function parsePrometheusText(body: string): ParsedMetrics {
-  const routes = new Map<string, MetricsRouteRow>();
-  const retentionPurged: Record<string, number> = {};
-  let totalRequests = 0;
-  let blockedRequests = 0;
-  let serverErrors = 0;
-  let clientErrors = 0;
-  let latencySum = 0;
-  let latencyCount = 0;
-
-  for (const rawLine of body.split("\n")) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-
-    const spaceIndex = line.lastIndexOf(" ");
-    if (spaceIndex === -1) continue;
-
-    const series = line.slice(0, spaceIndex);
-    const value = Number.parseFloat(line.slice(spaceIndex + 1));
-    if (!Number.isFinite(value)) continue;
-
-    const braceIndex = series.indexOf("{");
-    const metricName = braceIndex === -1 ? series : series.slice(0, braceIndex);
-    const labels = braceIndex === -1 ? {} : parseMetricLabels(series.slice(braceIndex));
-
-    if (metricName === "shadow_agent_http_requests_total") {
-      const route = labels.route ?? "unknown";
-      const status = labels.status ?? "";
-      const row = routes.get(route) ?? { route, requests: 0, statusCodes: {}, latencySum: 0, latencyCount: 0 };
-      row.requests += value;
-      row.statusCodes[status] = (row.statusCodes[status] ?? 0) + value;
-      routes.set(route, row);
-
-      totalRequests += value;
-      if (status === "403") blockedRequests += value;
-      if (status.startsWith("5")) serverErrors += value;
-      if (status.startsWith("4")) clientErrors += value;
-    } else if (metricName === "shadow_agent_http_request_duration_seconds_sum") {
-      const route = labels.route ?? "unknown";
-      const row = routes.get(route) ?? { route, requests: 0, statusCodes: {}, latencySum: 0, latencyCount: 0 };
-      row.latencySum += value;
-      routes.set(route, row);
-      latencySum += value;
-    } else if (metricName === "shadow_agent_http_request_duration_seconds_count") {
-      const route = labels.route ?? "unknown";
-      const row = routes.get(route) ?? { route, requests: 0, statusCodes: {}, latencySum: 0, latencyCount: 0 };
-      row.latencyCount += value;
-      routes.set(route, row);
-      latencyCount += value;
-    } else if (metricName === "shadow_agent_retention_purged_rows_total") {
-      retentionPurged[labels.table ?? "unknown"] = value;
-    }
-  }
-
-  return {
-    totalRequests,
-    blockedRequests,
-    serverErrors,
-    clientErrors,
-    latencySum,
-    latencyCount,
-    routes: Array.from(routes.values()).sort((a, b) => b.requests - a.requests),
-    retentionPurged,
-  };
-}
+type Snapshot = {
+  source: AdminConnection;
+  data: ParsedMetrics | null;
+  history: MetricsHistoryPoint[];
+  error: string;
+};
 
 export function useMetrics({
-  apiBaseUrl,
-  settings,
-  authSession,
-  addToast,
-  effectiveView,
-  hasAdminAccess,
+  connection, active, live, addToast,
 }: {
-  apiBaseUrl: string;
-  settings: AppSettings;
-  authSession: AuthSession | null;
+  connection: AdminConnection;
+  active: boolean;
+  live: boolean;
   addToast: (message: string, type?: Toast["type"]) => void;
-  effectiveView: ViewKey;
-  hasAdminAccess: boolean;
 }) {
-  const [metricsSnapshot, setMetricsSnapshot] = useState<ParsedMetrics | null>(null);
-  const [metricsHistory, setMetricsHistory] = useState<MetricsHistoryPoint[]>([]);
-  const [metricsError, setMetricsError] = useState("");
-  const [metricsLoading, setMetricsLoading] = useState(false);
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [loading, setLoading] = useState(false);
   const [metricsAutoRefresh, setMetricsAutoRefresh] = useState(true);
+  const current = useRef<AbortController | null>(null);
 
-  const loadMetrics = useCallback(
-    async (options?: { silent?: boolean }) => {
-      const silent = options?.silent ?? true;
-      if (!silent) setMetricsLoading(true);
-
-      const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 7000);
-
-      try {
-        const response = await fetch(`${apiBaseUrl}/metrics`, {
-          headers: buildHeaders(settings, "admin", false, authSession),
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const parsed = parsePrometheusText(await response.text());
-        setMetricsSnapshot(parsed);
-        setMetricsError("");
-        setMetricsHistory((prev) => [
-          ...prev.slice(-(METRICS_HISTORY_LIMIT - 1)),
-          {
-            ts: Date.now(),
-            totalRequests: parsed.totalRequests,
-            blockedRequests: parsed.blockedRequests,
-            serverErrors: parsed.serverErrors,
-            latencySum: parsed.latencySum,
-            latencyCount: parsed.latencyCount,
-          },
-        ]);
-        if (!silent) addToast("运行状态已刷新", "success");
-      } catch (error) {
-        const message =
-          error instanceof Error && error.name === "AbortError"
-            ? "请求超时"
-            : error instanceof Error
-              ? error.message
-              : "无法连接指标接口";
-        setMetricsError(message);
-        if (!silent) addToast(`运行状态刷新失败：${message}`, "error");
-      } finally {
-        window.clearTimeout(timer);
-        if (!silent) setMetricsLoading(false);
+  const loadMetrics = useCallback(async ({ silent = true } = {}) => {
+    if (!connection || current.current) return;
+    const controller = new AbortController();
+    current.current = controller;
+    setLoading(true);
+    const timer = window.setTimeout(() => controller.abort("timeout"), 7000);
+    try {
+      const response = await fetch(connection.base + "/metrics", {
+        headers: connection.headers, signal: controller.signal, cache: "no-store",
+      });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const data = parsePrometheusText(await response.text());
+      if (controller.signal.aborted) return;
+      const { totalRequests, forbiddenRequests, serverErrors, latencySum, latencyCount } = data;
+      const point = { ts: Date.now(), totalRequests, forbiddenRequests, serverErrors, latencySum, latencyCount };
+      setSnapshot((previous) => {
+        const previousHistory = previous?.source === connection ? previous.history : [];
+        const last = previousHistory.at(-1);
+        const history = last && (last.totalRequests > totalRequests || last.latencyCount > latencyCount)
+          ? [] : previousHistory.slice(-(METRICS_HISTORY_LIMIT - 1));
+        return { source: connection, data, history: [...history, point], error: "" };
+      });
+      if (!silent) addToast("运行状态已刷新", "success");
+    } catch (cause) {
+      if (controller.signal.aborted && controller.signal.reason !== "timeout") return;
+      const error = controller.signal.aborted ? "请求超时" : cause instanceof Error ? cause.message : "无法连接指标接口";
+      setSnapshot((old) => old?.source === connection ? { ...old, error } : { source: connection, data: null, history: [], error });
+      if (!silent) addToast("运行状态刷新失败 · " + error, "error");
+    } finally {
+      window.clearTimeout(timer);
+      if (current.current === controller) {
+        current.current = null;
+        setLoading(false);
       }
-    },
-    [addToast, apiBaseUrl, authSession, settings]
-  );
+    }
+  }, [addToast, connection]);
 
   useEffect(() => {
-    if (effectiveView !== "metrics" || !hasAdminAccess || !metricsAutoRefresh) return;
-
-    const tick = () => {
-      void loadMetrics({ silent: true });
-    };
-    // Defer the first sample out of the effect body to avoid cascading renders.
-    const initialTimer = window.setTimeout(tick, 0);
-    const timer = window.setInterval(tick, 5000);
+    if (!connection || (!active && !live)) return;
+    const tick = () => { if (!document.hidden) void loadMetrics(); };
+    const initial = window.setTimeout(tick, 0);
+    if (live || metricsAutoRefresh) document.addEventListener("visibilitychange", tick);
+    const interval = (live || metricsAutoRefresh) ? window.setInterval(tick, live ? 10000 : 5000) : 0;
     return () => {
-      window.clearTimeout(initialTimer);
-      window.clearInterval(timer);
+      window.clearTimeout(initial);
+      document.removeEventListener("visibilitychange", tick);
+      window.clearInterval(interval);
+      current.current?.abort();
+      current.current = null;
     };
-  }, [effectiveView, hasAdminAccess, loadMetrics, metricsAutoRefresh]);
+  }, [active, connection, live, loadMetrics, metricsAutoRefresh]);
 
+  const state = snapshot?.source === connection ? snapshot : null;
   return {
-    metricsSnapshot,
-    metricsHistory,
-    metricsError,
-    metricsLoading,
-    metricsAutoRefresh,
-    setMetricsAutoRefresh,
-    loadMetrics,
+    metricsSnapshot: state?.data ?? null, metricsHistory: state?.history ?? [],
+    metricsError: state?.error ?? "", metricsLoading: loading,
+    metricsAutoRefresh, setMetricsAutoRefresh, loadMetrics,
   };
 }

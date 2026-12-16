@@ -9,6 +9,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.audit import (
@@ -27,6 +28,7 @@ from app.config import (
 from app.custom_rules import custom_prompt_check
 from app.dlp import apply_response_dlp
 from app.schemas import AnalyzeRequest, ChatCompletionRequest, ChatMessage
+from app.streaming import simulated_events
 from app.upstream import (
     _attach_shadow_agent_metadata,
     _forward_to_upstream,
@@ -226,13 +228,17 @@ async def list_models(
     return {"object": "list", "data": data}
 
 
-@router.post("/chat/completions")
+@router.post(
+    "/chat/completions",
+    response_model=None,
+    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+)
 async def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
     principal: Principal = Depends(require_client),
     db: Session = Depends(get_db),
-) -> dict[str, Any]:
+) -> dict[str, Any] | StreamingResponse:
     request_id = (
         sanitize_request_id(request.headers.get("x-request-id")) or str(uuid.uuid4())
     )
@@ -503,7 +509,7 @@ async def chat_completions(
             },
         )
 
-    return {
+    completion = {
         "id": f"chatcmpl-shadow-{request_id}",
         "object": "chat.completion",
         "created": int(time.time()),
@@ -525,9 +531,16 @@ async def chat_completions(
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": "Shadow Agent gateway allowed this request. Downstream LLM call is simulated in this prototype.",
+                    "content": "ShadowAgent allowed this request. This is a simulated response. No upstream model was called.",
                 },
                 "finish_reason": "stop",
             }
         ],
     }
+    if payload.stream:
+        return StreamingResponse(
+            simulated_events(completion),
+            media_type="text/event-stream",
+            headers={"X-Shadow-Agent-Mode": "simulated", "Cache-Control": "no-cache"},
+        )
+    return completion

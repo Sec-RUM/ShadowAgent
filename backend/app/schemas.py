@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 MAX_MESSAGE_CONTENT_LENGTH = 12_000
 MAX_TOOL_ARGUMENTS_LENGTH = 20_000
@@ -283,7 +284,47 @@ class InterceptLogResponse(BaseModel):
     details: dict[str, Any]
 
 
-class SecurityPolicyResponse(BaseModel):
+class LogPage(BaseModel):
+    items: list[InterceptLogResponse]
+    next_cursor: str | None
+
+
+EventWindow = Literal["1h", "24h", "7d"]
+
+
+class EventCounts(BaseModel):
+    total: int = 0
+    blocked: int = 0
+    redacted: int = 0
+    monitored: int = 0
+    other: int = 0
+
+
+class EventBucket(EventCounts):
+    start: str
+    end: str
+
+
+class ThreatCount(BaseModel):
+    threat_type: str
+    count: int
+
+
+class EventSummary(BaseModel):
+    window: EventWindow
+    start: str
+    end: str
+    totals: EventCounts
+    buckets: list[EventBucket]
+    threats: list[ThreatCount]
+
+
+class ManagedRowResponse(BaseModel):
+    org_id: int | None
+    can_manage: bool
+
+
+class SecurityPolicyResponse(ManagedRowResponse):
     id: int
     name: str
     blacklist_keyword: str
@@ -294,16 +335,19 @@ class SecurityPolicyResponse(BaseModel):
     system_managed: bool
 
 
+PolicyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+
+
 class SecurityPolicyUpsert(BaseModel):
-    name: str = Field(min_length=1, max_length=128)
-    blacklist_keyword: str = Field(min_length=1, max_length=512)
+    name: PolicyName
+    blacklist_keyword: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
     description: str = Field(default="", max_length=4000)
     severity: str = Field(default="medium", max_length=32)
     scope: str = Field(default="Prompt", max_length=64)
     enabled: bool = True
 
 
-class ToolPolicyResponse(BaseModel):
+class ToolPolicyResponse(ManagedRowResponse):
     id: int
     tool_name: str
     description: str
@@ -313,10 +357,22 @@ class ToolPolicyResponse(BaseModel):
 
 
 class ToolPolicyUpsert(BaseModel):
-    tool_name: str = Field(min_length=1, max_length=128)
+    tool_name: PolicyName
     description: str = Field(default="", max_length=4000)
     allowed: bool = False
     requires_admin_approval: bool = False
+
+
+class ToolAuthorizationRequest(BaseModel):
+    tool_name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    approval_id: UUID | None = None
+
+    @field_validator("parameters")
+    @classmethod
+    def check_parameters(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _validate_parameters_size(value)
+        return value
 
 
 class ApprovalRequestResponse(BaseModel):
@@ -333,6 +389,9 @@ class ApprovalRequestResponse(BaseModel):
     details: dict[str, Any]
     reviewed_by: str
     review_comment: str
+    kind: Literal["review", "tool_execution"]
+    expires_at: str | None
+    consumed_at: str | None
     created_at: str
     updated_at: str
 
@@ -382,7 +441,7 @@ class CustomRuleImportRequest(BaseModel):
     mode: Literal["merge", "replace"] = "merge"
 
 
-class CustomRuleResponse(BaseModel):
+class CustomRuleResponse(ManagedRowResponse):
     id: int
     name: str
     description: str

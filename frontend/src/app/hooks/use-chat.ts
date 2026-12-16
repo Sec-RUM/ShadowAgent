@@ -1,137 +1,133 @@
-// 模型对话（chat）域：状态 + 提交流程 + 上游响应解析归仓（阶段 2）。
-// submitChat 走网关的 /api/v1/chat/completions（client 意图鉴权），行为与拆出前逐行等价。
-
-import { useMemo, useState } from "react";
-import type { AppSettings, AuthSession, ChatMessage, Toast } from "../types";
-import { buildHeaders, detailText } from "../api-client";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { AppSettings, AuthSession, ChatMessage } from "../types";
+import { apiGet, buildHeaders } from "../api-client";
 import { makeId } from "../app-meta";
-import type { GlassSelectOption } from "../components/glass-select";
+import { completionText, conversationHistory, modelChoices, readChatStream, responseMessage } from "../chat-protocol";
 
-export const DEFAULT_CHAT_MODEL = process.env.NEXT_PUBLIC_SHADOW_AGENT_DEFAULT_MODEL ?? "deepseek-chat";
-
-export const CHAT_MODEL_OPTIONS: GlassSelectOption[] = [
-  { value: "deepseek-chat", label: "DeepSeek Chat" },
-  { value: "deepseek-reasoner", label: "DeepSeek Reasoner" },
-  { value: "deepseek-v4-flash", label: "DeepSeek V4 Flash" },
-];
-
-function extractChatContent(value: unknown) {
-  if (!value || typeof value !== "object") return "";
-  const choices = (value as Record<string, unknown>).choices;
-  if (!Array.isArray(choices) || !choices[0] || typeof choices[0] !== "object") return "";
-
-  const message = (choices[0] as Record<string, unknown>).message;
-  if (!message || typeof message !== "object") return "";
-  const content = (message as Record<string, unknown>).content;
-  if (typeof content === "string") return content.trim();
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (part && typeof part === "object") return detailText((part as Record<string, unknown>).text);
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n")
-      .trim();
-  }
-  return "";
-}
+const configuredModel = process.env.NEXT_PUBLIC_SHADOW_AGENT_DEFAULT_MODEL?.trim();
+const fallback = ["deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash"];
 
 export function useChat({
-  apiBaseUrl,
-  settings,
-  authSession,
-  addToast,
-  hasGatewayAccess,
+  apiBaseUrl, settings, authSession, hasGatewayAccess, active,
 }: {
   apiBaseUrl: string;
   settings: AppSettings;
   authSession: AuthSession | null;
-  addToast: (message: string, type?: Toast["type"]) => void;
   hasGatewayAccess: boolean;
+  active: boolean;
 }) {
-  const [chatModel, setChatModel] = useState(DEFAULT_CHAT_MODEL);
-  const [chatInput, setChatInput] = useState("");
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [chatLoading, setChatLoading] = useState(false);
-  const [chatError, setChatError] = useState("");
+  const [selected, setModel] = useState("");
+  const [models, setModels] = useState<string[]>([]);
+  const [input, setInput] = useState("");
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [stream, setStream] = useState(false);
+  const [partial, setPartial] = useState("");
+  const request = useRef<AbortController | null>(null);
 
-  const chatModelOptions = useMemo<GlassSelectOption[]>(
-    () =>
-      CHAT_MODEL_OPTIONS.some((option) => option.value === chatModel)
-        ? CHAT_MODEL_OPTIONS
-        : [{ value: chatModel, label: chatModel }, ...CHAT_MODEL_OPTIONS],
-    [chatModel],
-  );
+  // A conversation belongs to one gateway and one session. Do not replay a
+  // previous account's messages on the next login or organization switch.
+  const clientKey = settings.clientApiKey;
+  useEffect(() => {
+    const reset = window.setTimeout(() => {
+      setMessages([]); setInput(""); setError(""); setPartial(""); setLoading(false);
+      setModels([]); setModel("");
+    }, 0);
+    return () => {
+      window.clearTimeout(reset);
+      request.current?.abort("session");
+      request.current = null;
+    };
+  }, [apiBaseUrl, authSession, clientKey]);
 
-  const submitChat = async (event: { preventDefault(): void }) => {
-    event.preventDefault();
-    const prompt = chatInput.trim();
-
-    if (!hasGatewayAccess) {
-      setChatError("当前账号没有模型调用权限，请先登录或配置 Client / Gateway API Key。\nDeepSeek Key 不需要填写在这里。\n");
-      return;
-    }
-    if (!prompt || chatLoading) return;
-
-    const userMessage: ChatMessage = { id: makeId("chat-user"), role: "user", content: prompt };
-    const requestMessages = [...chatMessages, userMessage].map(({ role, content }) => ({ role, content }));
-    setChatMessages((current) => [...current, userMessage]);
-    setChatInput("");
-    setChatError("");
-    setChatLoading(true);
-
+  useEffect(() => {
+    if (!active || !hasGatewayAccess) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 60_000);
+    const timer = window.setTimeout(() => controller.abort(), 6000);
+    void apiGet<unknown>(apiBaseUrl + "/api/v1/models", {
+      headers: buildHeaders(settings, "client", false, authSession), signal: controller.signal,
+    }).then((data) => {
+      if (!controller.signal.aborted) setModels(modelChoices(data));
+    }).catch(() => {
+      // Model discovery is optional. Keep the configured model usable.
+      if (!controller.signal.aborted) setModels([]);
+    }).finally(() => window.clearTimeout(timer));
+    return () => controller.abort();
+  }, [active, apiBaseUrl, authSession, settings, hasGatewayAccess]);
 
+  const options = useMemo(() => {
+    const ids = [...new Set([...(configuredModel ? [configuredModel] : []), ...models, ...fallback])];
+    return ids.map((id) => ({ value: id, label: id, description: models.includes(id) ? "网关提供" : "手动指定" }));
+  }, [models]);
+  const model = selected || options[0].value;
+  const stop = () => request.current?.abort("user");
+
+  const reset = () => {
+    if (request.current) return;
+    setInput(""); setMessages([]); setError(""); setPartial("");
+  };
+
+  const submit = async (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    const prompt = input.trim();
+    if (!prompt || request.current || !hasGatewayAccess) return;
+    const userMessage: ChatMessage = { id: makeId("user"), role: "user", content: prompt };
+    const controller = new AbortController();
+    request.current = controller;
+    const timer = window.setTimeout(() => controller.abort("timeout"), 60000);
+    setModel(model);
+    setMessages((prev) => [...prev, userMessage]);
+    setInput("");
+    setLoading(true);
+    setError("");
+    setPartial("");
+    let frame = 0;
+    let latest = "";
     try {
-      const response = await fetch(`${apiBaseUrl}/api/v1/chat/completions`, {
+      const response = await fetch(apiBaseUrl + "/api/v1/chat/completions", {
         method: "POST",
         headers: buildHeaders(settings, "client", true, authSession),
         signal: controller.signal,
-        body: JSON.stringify({
-          model: chatModel,
-          messages: requestMessages,
-          stream: false,
-        }),
+        body: JSON.stringify({ model, messages: conversationHistory([...messages, userMessage]), stream }),
       });
-      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!response.ok) {
-        const detail = data.detail && typeof data.detail === "object" ? data.detail : data;
-        throw new Error(detailText(detail) || `HTTP ${response.status}`);
+      if (!response.ok) throw new Error(responseMessage(await response.json().catch(() => null), "HTTP " + response.status));
+      let content: string;
+      if (response.headers.get("content-type")?.includes("text/event-stream")) {
+        content = await readChatStream(response.body, (value) => {
+          latest = value;
+          if (!frame) frame = requestAnimationFrame(() => {
+            if (!controller.signal.aborted) setPartial(latest);
+            frame = 0;
+          });
+        });
+      } else {
+        const data = await response.json();
+        content = completionText(data);
+        if (data?.error) throw new Error(responseMessage(data, "模型请求失败"));
       }
-
-      const content = extractChatContent(data);
-      if (!content) throw new Error("模型返回了空内容，请检查模型配置和上游响应。 ");
-      setChatMessages((current) => [...current, { id: makeId("chat-assistant"), role: "assistant", content }]);
-      addToast("模型已回复", "success");
-    } catch (error) {
-      const message =
-        error instanceof Error && error.name === "AbortError"
-          ? "请求超时，请检查后端和上游模型连接。"
-          : error instanceof Error
-            ? error.message
-            : "模型请求失败。";
-      setChatError(message);
-      addToast(`模型请求失败：${message}`, "error");
+      controller.signal.throwIfAborted();
+      if (!content.trim()) throw new Error("模型没有返回文本，请检查模型配置。");
+      setMessages((prev) => [...prev, { id: makeId("assistant"), role: "assistant", content }]);
+    } catch (cause) {
+      if (request.current !== controller) return;
+      const reason = controller.signal.reason;
+      setError(reason === "user" ? "已停止接收，本轮不会带入下一次请求。" :
+        reason === "timeout" ? "请求超时，请检查网关或模型连接。" :
+          cause instanceof Error ? cause.message : "模型请求失败");
+      setMessages((prev) => prev.map((message) => message.id === userMessage.id ? { ...message, incomplete: true } : message));
+      setInput(prompt);
     } finally {
       window.clearTimeout(timer);
-      setChatLoading(false);
+      if (frame) cancelAnimationFrame(frame);
+      if (request.current === controller) {
+        request.current = null;
+        setLoading(false);
+        setPartial("");
+      }
     }
   };
 
-  return {
-    chatModel,
-    setChatModel,
-    chatInput,
-    setChatInput,
-    chatMessages,
-    setChatMessages,
-    chatLoading,
-    chatError,
-    setChatError,
-    submitChat,
-    chatModelOptions,
-  };
+  return { model, setModel, options, input, setInput, messages, loading, error, stop, submit, reset,
+    stream, setStream, partial, hasGatewayAccess };
 }

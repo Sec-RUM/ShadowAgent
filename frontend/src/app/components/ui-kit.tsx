@@ -1,8 +1,3 @@
-// 共享 UI 原语：语义类常量、按钮变体、空态、通用格式化助手。
-// 从 page.tsx 原样搬出（前端单体拆解阶段 1）。零第三方依赖；
-// 颜色一律语义 token（双主题成立），新代码禁止再写硬编码色类。
-
-import type { ReactNode } from "react";
 import { formatBeijingTime } from "../time-utils";
 import type { SeverityLevel } from "../demo-scenarios";
 
@@ -12,39 +7,13 @@ export type IconComponent = React.ComponentType<{
 }>;
 
 export const buttonBase =
-  /* 结构层：颜色 / 悬停 / 按压 / 阴影全部由 globals.css 的 .btn-* 语义类承担，
-     两套按钮体系已合并 —— 这里的变体只决定用哪个语义类。
-     group 供图标微动效使用；spot 挂鼠标跟随光斑（globals.css .spot::before）。
-     焦点态不在此声明：CSS 类的 box-shadow 会压掉 Tailwind ring，
-     统一走 globals.css 的全局 :focus-visible outline（unlayered，优先级可靠）。 */
-  "group spot inline-flex min-h-9 max-w-full shrink-0 items-center justify-center gap-2 rounded-[var(--radius-sm)] px-3.5 py-1.5 text-[length:var(--text-caption)] font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50";
+  "group inline-flex min-h-9 max-w-full shrink-0 items-center justify-center gap-2 rounded-[var(--radius-sm)] px-3.5 py-1.5 text-[length:var(--text-caption)] font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50";
 
 export const inputBase =
   "min-h-9 w-full min-w-0 rounded-[var(--radius-sm)] border border-[var(--field-border)] bg-[var(--field-bg)] px-3 py-1.5 text-[length:var(--text-caption)] text-[var(--text-primary)] outline-none transition-colors duration-[var(--dur-fast)] placeholder:text-[var(--text-muted)] hover:border-[var(--field-border-strong)] focus:border-[var(--tone-accent)] focus:ring-2 focus:ring-[var(--tone-accent-surface)]";
 
-export const glassPanelClass =
-  "rounded-[var(--radius-lg)] border border-[var(--panel-border)] bg-[var(--panel-bg)] shadow-[var(--panel-shadow)] backdrop-blur-[var(--blur-glass)]";
-
-export const glassPanelSoftClass =
-  "rounded-[var(--radius-md)] border border-[var(--panel-border-soft)] bg-[var(--panel-bg-soft)] shadow-[var(--panel-shadow-soft)]";
-
-export const glassPanelMotionClass =
-  "group relative overflow-hidden transition-[border-color,background-color,box-shadow,transform] duration-[240ms] ease-[var(--ease-out-quart)] hover:-translate-y-0.5 hover:border-[var(--panel-border-strong)] hover:bg-[var(--panel-hover-bg)] hover:shadow-[var(--panel-shadow-hover)]";
-
 export function buttonClass(variant: "primary" | "secondary" | "ghost" | "danger" = "secondary") {
-  // 交互态（hover 抬升 / 按压 / 主按钮光泽扫过）统一收敛在 globals.css 的 .btn-*，
-  // 此处不再用 Tailwind 重复定义颜色 —— 双轨合并后行为全站一致。
   return `${buttonBase} btn-${variant}`;
-}
-
-export function EmptyState({ icon: Icon, title, children }: { icon: IconComponent; title: string; children: ReactNode }) {
-  return (
-    <div className="flex min-h-48 flex-col items-center justify-center rounded-[var(--radius-lg)] border border-dashed border-[var(--panel-border)] bg-[var(--surface-raised)] px-5 py-8 text-center backdrop-blur-[14px]">
-      <Icon className="h-8 w-8 text-[var(--text-muted)]" aria-hidden />
-      <h3 className="mt-3 text-[length:var(--text-heading)] font-semibold text-[var(--text-primary)]">{title}</h3>
-      <div className="mt-2 max-w-xl text-[length:var(--text-body)] leading-6 text-[var(--text-secondary)]">{children}</div>
-    </div>
-  );
 }
 
 export function asNumber(value: unknown, fallback = 0) {

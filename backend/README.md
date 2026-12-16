@@ -169,6 +169,26 @@ enumerated — with the default, every unrecognised tool name is refused. Built-
 defaults: `search_web`, `http_request`, `read_file` allowed; `execute_shell`
 denied pending admin approval.
 
+#### Verify an approval immediately before dispatch
+
+Agent executors may call `POST /api/v1/tools/authorize` with a managed
+`client` or `gateway` key and a JSON body containing `tool_name` and
+`parameters`. Dispatch only after a `200` response with `authorized: true`.
+A `202` response has an `approval_id` and an expiration time. A console
+administrator reviews that request in the existing approval queue. Use the
+same key, tool and parameters with the returned `approval_id` to claim it.
+
+Each approval expires 15 minutes after creation and supports one successful
+claim. The gateway checks the current tool and behavior policies on every call.
+It returns `409` when a matching approval cannot be claimed. Reviewers see
+parameters with the existing log redaction policy applied. The original
+parameter values remain part of the binding.
+
+The executor owns the tool registry and dispatch. Treat authorization as
+permission for one attempt. For side effects, give the tool its own idempotency
+key and reconcile uncertain outcomes before requesting another approval. Use
+the same trusted argument object for authorization and dispatch.
+
 ## Semantic Injection Detection (request side)
 
 Prompt-injection detection runs as a two-layer fusion inside

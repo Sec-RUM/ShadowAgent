@@ -99,11 +99,19 @@ def build_env(db_path: str) -> dict:
     """
     env = dict(os.environ)
     env.update({
+        # Neither an explicit URL nor a developer .env may redirect the
+        # disposable gate to a real database, model or webhook.
+        "SHADOW_AGENT_LOAD_LOCAL_ENV": "false",
+        "SHADOW_AGENT_DATABASE_URL": "",
         "SHADOW_AGENT_DATABASE_PATH": db_path,
+        "SHADOW_AGENT_REDIS_URL": "",
+        "SHADOW_AGENT_ALERT_WEBHOOK_URL": "",
+        "SHADOW_AGENT_REMOTE_FALLBACK_MODE": "off",
+        "SHADOW_AGENT_UPSTREAM_CHAT_COMPLETIONS_URL": "",
         "SHADOW_AGENT_RATE_LIMIT_PER_MINUTE": "1000000",
         "SHADOW_AGENT_LOG_RATE_LIMIT_PER_MINUTE": "1000000",
         "SHADOW_AGENT_ALLOW_SIMULATED_RESPONSES": "true",
-        "SHADOW_AGENT_UPSTREAM_BASE_URL": " ",
+        "SHADOW_AGENT_UPSTREAM_BASE_URL": "",
         "SHADOW_AGENT_ALLOWED_ORIGINS": "http://127.0.0.1:3000",
         "PYTHONUNBUFFERED": "1",
     })

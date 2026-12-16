@@ -14,9 +14,9 @@ WORKDIR /app
 # Optional shared-state backend for multi-instance deployments: build with
 # --build-arg INSTALL_REDIS=true and set SHADOW_AGENT_REDIS_URL at runtime.
 ARG INSTALL_REDIS=false
-COPY requirements.txt ./
+COPY requirements.txt requirements-redis.txt ./
 RUN if [ "$INSTALL_REDIS" = "true" ]; then \
-        pip install --no-cache-dir -r requirements.txt redis==8.1.0; \
+        pip install --no-cache-dir -r requirements.txt -r requirements-redis.txt; \
     else \
         pip install --no-cache-dir -r requirements.txt; \
     fi
@@ -39,4 +39,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 # Apply pending migrations, then serve. Single worker by design: the in-memory
 # login throttle, rate limiter, and JWT revocation set are process-local.
-CMD ["sh", "-c", "python -m alembic upgrade head && python -m uvicorn main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "python -m alembic upgrade head && exec python -m uvicorn main:app --host 0.0.0.0 --port 8000"]

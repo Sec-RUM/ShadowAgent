@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any
 
@@ -18,8 +17,9 @@ from app.config import (
     _upstream_trust_env,
 )
 from app.custom_rules import enabled_rules
-from app.dlp import StreamingDlpScanner, response_dlp_mode
+from app.dlp import response_dlp_mode
 from app.schemas import ChatCompletionRequest, ChatMessage
+from app.streaming import CompletionStream, sse_frames
 from app.upstream_resilience import reset_upstream_resilience, send_with_resilience
 
 logger = logging.getLogger("shadow_agent.upstream")
@@ -326,217 +326,30 @@ async def _stream_upstream_response(
             },
         )
 
-    dlp_mode = response_dlp_mode()
-    dlp_rules: list = []
-    if dlp_mode != "off" and db is not None:
-        dlp_rules = enabled_rules(db, target="response", org_id=org_id)
-    content_scanner = StreamingDlpScanner(
-        mode=dlp_mode,
-        rules=dlp_rules,
-        request_id=request_id,
-        details={"mode": "proxy-stream", "model": upstream_model, "stream_scope": "content"},
-        org_id=org_id,
-    )
-    # One scanner per streamed tool call, keyed by the OpenAI ``index`` field.
-    # Tool arguments are model output exactly like ``content`` is, so they get
-    # the same hold-back guarantee instead of being forwarded unscanned.
-    argument_scanners: dict[int, StreamingDlpScanner] = {}
-
-    def _arguments_scanner(index: int) -> StreamingDlpScanner:
-        scanner = argument_scanners.get(index)
-        if scanner is None:
-            scanner = StreamingDlpScanner(
-                mode=dlp_mode,
-                rules=dlp_rules,
-                request_id=request_id,
-                details={
-                    "mode": "proxy-stream",
-                    "model": upstream_model,
-                    "stream_scope": f"tool_calls[{index}].function.arguments",
-                },
-                org_id=org_id,
-            )
-            argument_scanners[index] = scanner
-        return scanner
-
-    def _stream_blocked() -> bool:
-        return content_scanner.blocked or any(
-            scanner.blocked for scanner in argument_scanners.values()
+    try:
+        mode = response_dlp_mode()
+        rules = (
+            enabled_rules(db, target="response", org_id=org_id)
+            if mode != "off" and db is not None
+            else []
         )
-
-    def _blocked_payload() -> dict[str, Any]:
-        """Block payload from whichever scanner tripped first."""
-        if content_scanner.blocked:
-            return content_scanner.blocked_payload()
-        for scanner in argument_scanners.values():
-            if scanner.blocked:
-                return scanner.blocked_payload()
-        return content_scanner.blocked_payload()
+        inspector = CompletionStream(
+            mode=mode, rules=rules, request_id=request_id, model=upstream_model, org_id=org_id
+        )
+    except Exception:
+        await response.aclose()
+        raise
 
     async def iterator():
-        sse_buffer = b""
         try:
-            async for chunk in response.aiter_raw():
-                sse_buffer += chunk
-                # Only process complete SSE frames (delimited by a blank line).
-                while b"\n\n" in sse_buffer:
-                    frame, sse_buffer = sse_buffer.split(b"\n\n", 1)
-                    out = _process_sse_frame(frame)
-                    if out is not None:
-                        yield out
-                    if _stream_blocked():
-                        return  # error frame already emitted; terminate stream
-            if sse_buffer:
-                out = _process_sse_frame(sse_buffer)
-                if out is not None:
-                    yield out
-            for scanner in (content_scanner, *argument_scanners.values()):
-                scanner.finalize_logging()
+            # Decode transport compression before splitting SSE events.
+            async for frame in sse_frames(response.aiter_bytes()):
+                yield inspector.process(frame)
+                if inspector.finished:
+                    break
         finally:
             await response.aclose()
-
-    def _scan_segment(scanner: StreamingDlpScanner, text: str) -> str | None:
-        """Feed one streamed fragment to a scanner.
-
-        Returns the text to forward, or ``None`` when the fragment must be
-        withheld — either because it sits inside the hold-back window or
-        because the stream is now blocked. Callers disambiguate with
-        ``_stream_blocked()``.
-        """
-        emitted = scanner.feed(text)
-        if scanner.blocked or not emitted:
-            return None
-        return emitted
-
-    def _process_sse_frame(frame: bytes) -> bytes | None:
-        """Scan/redact one SSE frame; returns the bytes to forward (or None)."""
-        if dlp_mode == "off":
-            return frame + b"\n\n"
-
-        text = frame.decode("utf-8", errors="replace")
-        out_lines: list[str] = []
-        for line in text.split("\n"):
-            stripped = line.strip()
-            if not stripped.startswith("data:"):
-                out_lines.append(line)
-                continue
-            data = stripped[5:].strip()
-            if data == "[DONE]":
-                if not _stream_blocked():
-                    flushed = content_scanner.finish()
-                    if flushed:
-                        out_lines.append(
-                            "data: "
-                            + json.dumps(
-                                {"choices": [{"index": 0, "delta": {"content": flushed}}]},
-                                ensure_ascii=False,
-                            )
-                        )
-                    for index in sorted(argument_scanners):
-                        tail = argument_scanners[index].finish()
-                        if not tail:
-                            continue
-                        out_lines.append(
-                            "data: "
-                            + json.dumps(
-                                {
-                                    "choices": [
-                                        {
-                                            "index": 0,
-                                            "delta": {
-                                                "tool_calls": [
-                                                    {
-                                                        "index": index,
-                                                        "function": {"arguments": tail},
-                                                    }
-                                                ]
-                                            },
-                                        }
-                                    ]
-                                },
-                                ensure_ascii=False,
-                            )
-                        )
-                out_lines.append("data: [DONE]")
-                continue
-            if _stream_blocked():
-                continue  # drop remaining content after a block
-            try:
-                event = json.loads(data)
-            except ValueError:
-                out_lines.append(line)
-                continue
-            choices = event.get("choices") if isinstance(event, dict) else None
-            if (
-                not isinstance(choices, list)
-                or not choices
-                or not isinstance(choices[0], dict)
-            ):
-                out_lines.append(line)
-                continue
-            delta = choices[0].get("delta")
-            if not isinstance(delta, dict):
-                out_lines.append(line)
-                continue
-
-            mutated = False
-
-            content = delta.get("content")
-            if isinstance(content, str) and content:
-                emitted = _scan_segment(content_scanner, content)
-                if _stream_blocked():
-                    out_lines.append(
-                        "data: "
-                        + json.dumps({"error": _blocked_payload()}, ensure_ascii=False)
-                    )
-                    out_lines.append("data: [DONE]")
-                    continue
-                if emitted is None:
-                    continue  # withhold this frame's content (hold-back window)
-                if emitted != content:
-                    delta["content"] = emitted
-                    mutated = True
-
-            tool_calls = delta.get("tool_calls")
-            if isinstance(tool_calls, list):
-                for call in tool_calls:
-                    if not isinstance(call, dict):
-                        continue
-                    function = call.get("function")
-                    if not isinstance(function, dict):
-                        continue
-                    arguments = function.get("arguments")
-                    if not isinstance(arguments, str) or not arguments:
-                        continue
-                    call_index = call.get("index")
-                    if not isinstance(call_index, int):
-                        call_index = 0
-                    emitted = _scan_segment(_arguments_scanner(call_index), arguments)
-                    if _stream_blocked():
-                        break
-                    if emitted is None:
-                        # Hold-back window: drop only the arguments fragment so
-                        # this call's id/name still reach the client; the
-                        # withheld text is emitted by a later frame.
-                        function.pop("arguments", None)
-                        mutated = True
-                        continue
-                    if emitted != arguments:
-                        function["arguments"] = emitted
-                        mutated = True
-                if _stream_blocked():
-                    out_lines.append(
-                        "data: "
-                        + json.dumps({"error": _blocked_payload()}, ensure_ascii=False)
-                    )
-                    out_lines.append("data: [DONE]")
-                    continue
-
-            if mutated:
-                out_lines.append("data: " + json.dumps(event, ensure_ascii=False))
-            else:
-                out_lines.append(line)
-        return ("\n".join(out_lines) + "\n\n").encode("utf-8")
+            inspector.finalize_logging()
 
     return StreamingResponse(
         iterator(),

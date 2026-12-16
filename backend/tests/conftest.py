@@ -15,6 +15,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 
 # --- environment isolation (must precede `from main import app`) ---
+for name in tuple(os.environ):
+    if name.startswith("SHADOW_AGENT_") and name != "SHADOW_AGENT_REDIS_TEST_URL":
+        del os.environ[name]
+os.environ["SHADOW_AGENT_LOAD_LOCAL_ENV"] = "false"
 os.environ["SHADOW_AGENT_ADMIN_API_KEY"] = "test-admin-key"
 os.environ["SHADOW_AGENT_CLIENT_API_KEY"] = "test-client-key"
 os.environ["SHADOW_AGENT_ALLOW_SIMULATED_RESPONSES"] = "true"

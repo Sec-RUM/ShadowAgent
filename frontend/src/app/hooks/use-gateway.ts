@@ -1,22 +1,12 @@
-// 网关测试（gateway）域：表单状态 + 检测提交归仓（阶段 2）。
-// localInspect（前端预检）与 appendLocalDecisionLog（本地日志落账）仍属 page 的演示骨架，
-// 以回调注入；friendlyDecisionReason 已上移 app-meta 供 page/Hook 共用。
-
-import { useState, type FormEvent } from "react";
-import type { AnalyzeResponse, AppSettings, AuthSession, InterceptLog, LocalDecision, Toast } from "../types";
-import type { GatewayFormState, GatewayResult } from "../gateway-types";
-import { apiSend, buildHeaders, detailText } from "../api-client";
-import { asNumber, friendlyDecisionReason } from "../components/ui-kit";
-import { DEFAULT_GATEWAY_FORM } from "../gateway-types";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import type { AnalyzeResponse, AppSettings, AuthSession, LocalDecision, Toast } from "../types";
+import { DEFAULT_GATEWAY_FORM, inspectionInput, inspectRequest, type GatewayFormState, type GatewayResult } from "../gateway-types";
+import { buildHeaders, readJsonResponse } from "../api-client";
+import { friendlyDecisionReason } from "../components/ui-kit";
+import { completionText, readChatStream, responseMessage } from "../chat-protocol";
 
 export function useGateway({
-  apiBaseUrl,
-  settings,
-  authSession,
-  hasGatewayAccess,
-  addToast,
-  localInspect,
-  appendLocalDecisionLog,
+  apiBaseUrl, settings, authSession, hasGatewayAccess, addToast, localInspect, defaultModel,
 }: {
   apiBaseUrl: string;
   settings: AppSettings;
@@ -24,143 +14,132 @@ export function useGateway({
   hasGatewayAccess: boolean;
   addToast: (message: string, type?: Toast["type"]) => void;
   localInspect: (prompt: string, externalContext: string, toolName: string, parameters: string) => LocalDecision;
-  appendLocalDecisionLog: (decision: LocalDecision, prompt: string, extra?: Record<string, unknown>) => InterceptLog;
+  defaultModel: string;
 }) {
   const [gatewayLoading, setGatewayLoading] = useState(false);
   const [gatewayResult, setGatewayResult] = useState<GatewayResult | null>(null);
   const [gatewayForm, setGatewayForm] = useState<GatewayFormState>(DEFAULT_GATEWAY_FORM);
+  const pending = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const reset = window.setTimeout(() => {
+      setGatewayLoading(false);
+      setGatewayResult(null);
+      setGatewayForm(DEFAULT_GATEWAY_FORM);
+    }, 0);
+    return () => {
+      window.clearTimeout(reset);
+      pending.current?.abort("session");
+      pending.current = null;
+    };
+  }, [apiBaseUrl, authSession, settings.clientApiKey]);
 
   const submitGatewayTest = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!gatewayForm.prompt.trim() && !gatewayForm.externalContext.trim()) {
-      addToast("请输入 Prompt 或外部上下文", "error");
+    if (pending.current) return;
+    let input: ReturnType<typeof inspectionInput>;
+    try { input = inspectionInput(gatewayForm); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : "请检查输入";
+      setGatewayResult({ ok: false, title: "请检查表单", message });
+      addToast(message, "error");
       return;
     }
-
-    let parameters: Record<string, unknown> | null = null;
-    try {
-      parameters = gatewayForm.parameters.trim() ? (JSON.parse(gatewayForm.parameters) as Record<string, unknown>) : null;
-    } catch {
-      addToast("工具参数不是有效 JSON", "error");
-      return;
-    }
-
-    const decision = localInspect(gatewayForm.prompt, gatewayForm.externalContext, gatewayForm.toolName, gatewayForm.parameters);
 
     if (!hasGatewayAccess) {
-      const log = appendLocalDecisionLog(decision, gatewayForm.prompt || gatewayForm.externalContext || "Local preflight", {
-        local_preflight: true,
-        external_context: gatewayForm.externalContext,
-        tool_name: gatewayForm.toolName || undefined,
-      });
+      const decision = localInspect(gatewayForm.prompt, gatewayForm.externalContext, gatewayForm.toolName, gatewayForm.parameters);
       setGatewayResult({
         ok: decision.allowed,
         title: decision.allowed ? "本地预检通过" : "本地预检已拦截",
-        message: decision.allowed
-          ? "当前未登录且未配置 API Key，因此仅执行本地风险预检；登录后可请求后端网关。"
-          : "当前未登录且未配置 API Key，已使用前端预检模拟 Shadow Agent 的间接提示词注入拦截。",
-        detail: log.details,
+        message: "当前没有对话凭据，仅运行浏览器中的示例检测。结果未发送到网关。",
+        detail: decision,
       });
-      addToast(decision.allowed ? "本地预检通过" : "本地预检已拦截", decision.allowed ? "success" : "error");
       return;
     }
 
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    let timer = window.setTimeout(() => controller.abort("timeout"), 12000);
+    const started = performance.now();
+    const headers = buildHeaders(settings, "client", true, authSession);
+    let analysis: AnalyzeResponse | undefined;
+    const finish = (result: GatewayResult) => {
+      if (pending.current !== controller) return;
+      setGatewayResult({ ...result, elapsedMs: Math.round(performance.now() - started), analysis });
+    };
     setGatewayLoading(true);
     setGatewayResult(null);
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 10000);
-
     try {
-      const analyzeData = await apiSend<AnalyzeResponse & { detail?: unknown }>(
-        `${apiBaseUrl}/api/v1/analyze`,
-        "POST",
-        {
-          prompt: gatewayForm.prompt || "请处理外部上下文",
-          external_context: gatewayForm.externalContext || null,
-          tool_name: gatewayForm.toolName || null,
-          parameters,
-        },
-        { headers: buildHeaders(settings, "client", true, authSession), signal: controller.signal }
-      );
-      if (analyzeData.decision === "blocked") {
-        const firstBlocked = analyzeData.blocked_checks?.[0] ?? {};
-        const blockedDecision: LocalDecision = {
-          allowed: false,
-          riskScore: asNumber(analyzeData.risk_score, decision.riskScore),
-          reason: friendlyDecisionReason(detailText(firstBlocked.reason), detailText(firstBlocked.category) || analyzeData.category),
-          matchedRules: Array.isArray(firstBlocked.matched_rules) ? firstBlocked.matched_rules.map(detailText) : decision.matchedRules,
-          layer: detailText(firstBlocked.name) || decision.layer,
-          category: detailText(firstBlocked.category) || analyzeData.category,
-          recommendedAction: analyzeData.recommended_action,
-        };
-        appendLocalDecisionLog(blockedDecision, gatewayForm.prompt || gatewayForm.externalContext || "Local preflight", {
-          analyze_detail: analyzeData,
-          external_context: gatewayForm.externalContext,
-          tool_name: gatewayForm.toolName || undefined,
+      analysis = await inspectRequest(apiBaseUrl, input, headers, signal);
+      signal.throwIfAborted();
+      if (analysis.decision === "blocked") {
+        const first = analysis.blocked_checks[0];
+        finish({
+          ok: false, title: "预检已拦截",
+          message: friendlyDecisionReason(String(first?.reason || "未通过网关策略"), analysis.category), detail: analysis,
         });
-        setGatewayResult({
-          ok: false,
-          title: "后端预检已拦截",
-          message: blockedDecision.reason,
-          detail: analyzeData,
-        });
-        addToast("后端预检已拦截", "error");
         return;
       }
-
-      const response = await fetch(`${apiBaseUrl}/api/v1/chat/completions`, {
-        method: "POST",
-        headers: buildHeaders(settings, "client", true, authSession),
-        signal: controller.signal,
+      if (!gatewayForm.callModel) {
+        finish({ ok: true, title: "预检通过", message: "输入符合当前检查项。未调用模型或执行工具。", detail: analysis });
+        return;
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => controller.abort("timeout"), 60000);
+      const trace = globalThis.crypto?.randomUUID?.();
+      const response = await fetch(apiBaseUrl + "/api/v1/chat/completions", {
+        method: "POST", headers: trace ? { ...headers, "X-Request-ID": trace } : headers, signal,
         body: JSON.stringify({
-          model: gatewayForm.model,
-          messages: [{ role: "user", content: gatewayForm.prompt || "请处理外部上下文" }],
-          external_context: gatewayForm.externalContext || null,
-          tool_name: gatewayForm.toolName || null,
-          parameters,
+          model: gatewayForm.model.trim() || defaultModel,
+          messages: [{ role: "user", content: input.prompt }],
+          external_context: input.external_context, tool_name: input.tool_name, parameters: input.parameters,
           stream: gatewayForm.stream,
         }),
       });
-      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!response.ok) {
-        const detail = data.detail && typeof data.detail === "object" ? (data.detail as Record<string, unknown>) : data;
-        const blockedDecision: LocalDecision = {
-          allowed: false,
-          riskScore: asNumber(detail.risk_score, decision.riskScore),
-          reason: friendlyDecisionReason(detailText(detail.reason), detailText(detail.category)),
-          matchedRules: Array.isArray(detail.matched_rules) ? detail.matched_rules.map(detailText) : decision.matchedRules,
-          layer: detailText(detail.layer) || decision.layer,
-        };
-        appendLocalDecisionLog(blockedDecision, gatewayForm.prompt || gatewayForm.externalContext || "Local preflight", { backend_detail: detail });
-        setGatewayResult({ ok: false, title: "后端网关已拦截", message: blockedDecision.reason, detail });
-        addToast("后端网关已拦截", "error");
+      const requestId = response.headers.get("x-request-id") ?? trace;
+      const streaming = response.ok && response.headers.get("content-type")?.includes("text/event-stream");
+      if (streaming) {
+        const content = await readChatStream(response.body);
+        signal.throwIfAborted();
+        if (!content.trim()) throw new Error("模型未返回文本");
+        finish({ ok: true, title: "流式回复完成", message: content, requestId, detail: { stream: true, content } });
         return;
       }
-
-      setGatewayResult({ ok: true, title: "后端网关通过", message: "请求已通过 Shadow Agent 审计并返回响应。", detail: data });
-      addToast("网关测试通过", "success");
+      const data = await readJsonResponse(response) as Record<string, unknown> | null;
+      signal.throwIfAborted();
+      if (!response.ok) {
+        const detail = data?.detail as Record<string, unknown> | undefined;
+        if (response.status !== 403 || detail?.error !== "shadow_agent_intercepted") {
+          throw new Error(responseMessage(data, "网关请求失败 · HTTP " + response.status));
+        }
+        finish({
+          ok: false, title: "网关已拦截", message: friendlyDecisionReason(String(detail.reason || "请求未通过审计"), String(detail.category || "")),
+          requestId: typeof detail.request_id === "string" ? detail.request_id : requestId, detail,
+        });
+        return;
+      }
+      const text = completionText(data);
+      const calls = Array.isArray(data?.choices) && data.choices[0]?.message?.tool_calls;
+      if (!text.trim() && (!Array.isArray(calls) || !calls.length)) throw new Error("网关未返回有效的模型回复");
+      finish({ ok: true, title: "模型已回复", message: text || "返回了工具调用建议。测试台不会执行工具。", requestId, detail: data });
     } catch (error) {
-      const message =
-        error instanceof Error && error.name === "AbortError"
-          ? "请求超时"
-          : error instanceof Error
-            ? error.message
-            : "请求失败";
-      setGatewayResult({ ok: false, title: "请求失败", message, detail: { local_preflight: decision } });
-      addToast(`网关测试失败：${message}`, "error");
+      if (pending.current !== controller) return;
+      const cancelled = signal.reason === "user";
+      const message = cancelled ? "已停止等待回复。" : signal.aborted ? "请求超时，请检查网关或模型状态"
+        : error instanceof Error ? error.message : "网关连接失败";
+      finish({ ok: false, title: cancelled ? "测试已取消" : "请求失败", message });
     } finally {
       window.clearTimeout(timer);
-      setGatewayLoading(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setGatewayLoading(false);
+      }
     }
   };
 
-
   return {
-    gatewayLoading,
-    gatewayResult,
-    gatewayForm,
-    setGatewayForm,
-    setGatewayResult,
-    submitGatewayTest,
+    gatewayLoading, gatewayResult, gatewayForm, setGatewayForm, setGatewayResult, submitGatewayTest,
+    cancelGateway: () => pending.current?.abort("user"),
   };
 }
