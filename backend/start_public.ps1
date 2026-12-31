@@ -34,4 +34,4 @@ if (-not $env:SHADOW_AGENT_CLIENT_API_KEY -and -not $env:SHADOW_AGENT_JWT_SECRET
     throw "Set SHADOW_AGENT_CLIENT_API_KEY or SHADOW_AGENT_JWT_SECRET, or add one of them to backend/.env before exposing the backend."
 }
 
-python -m uvicorn main:app --host $HostAddress --port $Port
+& "C:\Users\rum12\.workbuddy\binaries\python\envs\shadowagent\Scripts\python.exe" -m uvicorn main:app --host $HostAddress --port $Port

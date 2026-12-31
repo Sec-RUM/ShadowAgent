@@ -1,0 +1,49 @@
+# PostgreSQL overlay for docker-compose.yml.
+#
+# SQLite remains the default for `docker compose up`. To run the same stack on
+# PostgreSQL instead:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+#
+# The overlay:
+#   - builds the backend image with INSTALL_POSTGRES=true (psycopg v3 driver);
+#   - starts a postgres:16 server with a healthcheck and persistent volume;
+#   - points the backend at it via SHADOW_AGENT_DATABASE_URL
+#     (the backend entrypoint runs `alembic upgrade head` before uvicorn).
+#
+# Overridable from the environment (defaults are local-dev only):
+#   SHADOW_AGENT_POSTGRES_USER / SHADOW_AGENT_POSTGRES_PASSWORD /
+#   SHADOW_AGENT_POSTGRES_DB / SHADOW_AGENT_POSTGRES_PORT
+
+services:
+  backend:
+    build:
+      args:
+        INSTALL_POSTGRES: "true"
+    environment:
+      SHADOW_AGENT_DATABASE_URL: postgresql+psycopg://${SHADOW_AGENT_POSTGRES_USER:-shadowagent}:${SHADOW_AGENT_POSTGRES_PASSWORD:-shadowagent}@postgres:5432/${SHADOW_AGENT_POSTGRES_DB:-shadowagent}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    # Pinned multi-arch manifest digest; refresh via docs/releasing.md.
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SHADOW_AGENT_POSTGRES_USER:-shadowagent}
+      POSTGRES_PASSWORD: ${SHADOW_AGENT_POSTGRES_PASSWORD:-shadowagent}
+      POSTGRES_DB: ${SHADOW_AGENT_POSTGRES_DB:-shadowagent}
+    ports:
+      # Loopback only; default port 55432 avoids clashing with a local server.
+      - "127.0.0.1:${SHADOW_AGENT_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - shadowagent-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  shadowagent-postgres-data:

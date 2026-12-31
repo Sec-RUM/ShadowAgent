@@ -65,6 +65,34 @@ def test_test_suite_and_frontend_build_are_still_gated(workflow: str) -> None:
     assert "npm run build" in workflow
 
 
+def test_backend_static_gates_run_in_ci(workflow: str) -> None:
+    assert "python -m ruff check ." in workflow, "后端 ruff 静态检查步骤丢失"
+    assert "python -m mypy" in workflow, "后端 mypy 类型检查步骤丢失"
+
+
+def test_postgres_job_runs_migrations_and_suite(workflow: str) -> None:
+    assert "backend-tests-postgres:" in workflow, "PostgreSQL 测试 job 丢失"
+    job = workflow.split("backend-tests-postgres:")[1].split("backend-tests-redis:")[0]
+    assert "postgres:16-alpine" in job
+    assert "SHADOW_AGENT_TEST_DATABASE_URL" in job
+    assert "alembic check" in job
+    assert "alembic downgrade base" in job
+    assert "tools/pg_backup_restore.py drill" in job
+    assert "python -m pytest tests -v" in job
+
+
+def test_ha_smoke_job_runs_against_postgres_and_redis(workflow: str) -> None:
+    assert "backend-ha-smoke:" in workflow, "HA 双实例冒烟 job 丢失"
+    job = workflow.split("backend-ha-smoke:")[1].split("frontend-build:")[0]
+    assert "postgres:16-alpine" in job
+    assert "redis:7-alpine" in job
+    assert "tools/ha_smoke.py" in job
+
+
+def test_redis_job_runs_multi_instance_tests(workflow: str) -> None:
+    assert "tests/test_multi_instance.py" in workflow, "Redis 多实例测试没有接进 CI"
+
+
 def test_frontend_unit_tests_run_in_ci(workflow: str) -> None:
     assert "npm test" in workflow, (
         "前端单元测试步骤丢失 —— 它守的是构建/类型检查都抓不到的判定逻辑"

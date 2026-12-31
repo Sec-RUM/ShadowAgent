@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.approvals import APPROVAL_TTL
 from app.audit import _record_admin_action
 from app.auth_helpers import _principal_label
+from app.controls import Principal, require_admin
 from app.events import subscribe, unsubscribe
 from app.monitoring import database_time, descending_page, event_summary
 from app.schemas import (
@@ -30,7 +31,6 @@ from app.tenancy import scoped_query
 from app.utils import _json_loads_safe, _utc_timestamp, utc_now
 from database import get_db
 from models import AlertEvent, ApprovalRequest, InterceptLog
-from security_controls import Principal, require_admin
 
 router = APIRouter(prefix="/api/v1", tags=["monitoring"])
 

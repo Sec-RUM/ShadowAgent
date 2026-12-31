@@ -1,7 +1,7 @@
 """baseline schema
 
 Revision ID: 8f95773ab0c6
-Revises: 
+Revises:
 Create Date: 2026-08-26 18:25:05.917239
 
 """
@@ -9,9 +9,9 @@ from __future__ import annotations
 
 from typing import Sequence, Union
 
-from alembic import op
 import sqlalchemy as sa
 
+from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = '8f95773ab0c6'

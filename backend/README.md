@@ -13,8 +13,28 @@ backend/
     serializers.py   # ORM row -> response serialization
     auth_helpers.py  # console auth/session helpers
     audit.py         # intercept logging, approvals, alerts, admin audit
+    pipeline.py      # shared request-security pipeline (prompt/tool/DLP decisions)
     upstream.py      # upstream LLM forwarding (shared connection pool)
+    streaming.py     # SSE forwarders + simulated OpenAI/Anthropic streams
+    usage.py         # token usage accounting + cost estimation
+    budgets.py       # budget enforcement: period aggregates, soft alerts, hard reject
+    greyband.py      # grey-band (Monitored) candidate export/label loop
+    anthropic_compat.py # Anthropic Messages error/compat helpers
     metrics.py       # Prometheus /metrics counters + latency histograms
+    shared_state.py  # optional Redis client + instance id (rate limit/events/alerts)
+    events.py        # SSE event bus (in-memory + optional Redis Pub/Sub fan-out)
+    alerts.py        # webhook alert queue (in-memory + optional shared Redis queue)
+    readiness.py     # /ready checks: database, Alembic schema head, Redis ping
+    security/        # security engine package
+      decision.py    #   AuditDecision / ThreatMatch
+      injection.py   #   layer-1 signatures + layer-2 semantic check
+      policy.py      #   DB-backed prompt/tool policies + inspect_prompt
+      behavior.py    #   tool permission + behavior risk checks
+    controls/        # auth/rate-limit/redaction package
+      principal.py   #   Principal + role sets
+      rate_limit.py  #   IP limiter, login throttle, Redis shared state, middleware
+      auth.py        #   env keys, managed API keys, JWT, password hashing
+      redaction.py   #   log/audit redaction + JSON sanitisation
     routers/         # HTTP routers per domain
       auth.py        #   /api/v1/auth/*
       api_keys.py    #   /api/v1/api-keys*
@@ -24,19 +44,28 @@ backend/
       tool_policies.py # /api/v1/tool-policies*
       rules.py       #   /api/v1/rules* (custom rules + dlp-status)
       gateway.py     #   /api/v1/analyze, /api/v1/chat/completions
+      responses.py   #   /api/v1/responses (OpenAI Responses API)
+      messages.py    #   /api/v1/messages (Anthropic Messages API)
+      usage.py       #   /api/v1/usage/summary, /api/v1/usage/export (CSV)
+      budgets.py     #   /api/v1/budgets* (budget policies + live usage status)
+      greyband.py    #   /api/v1/greyband/*
     semantic.py      # request-side ML injection classifier (runtime)
     semantic_corpus.py # labeled bilingual training corpus (1105 samples)
     semantic_model.json # trained model artifact (loaded in-process)
     dlp.py           # response-side DLP engine + streaming scanner
-  tools/             # train_semantic_model.py, bench_semantic.py,
-                     # ablate_ngram_scope.py, ablate_language_coverage.py,
-                     # smoke_check.py
+  tools/             # train/bench/corpus_gate/smoke/compat/ha_smoke/pg_backup_restore + probes
   alembic/           # migration environment + versions
-  security_engine.py # policy/permission/risk engines
-  security_controls.py # auth, rate limiting, redaction
+  security_engine.py # compatibility shim -> app.security.injection
+  security_controls.py # compatibility shim -> app.controls
   database.py / models.py
+  pyproject.toml     # ruff + mypy configuration (static gates)
   tests/             # pytest suite (fast, isolated temp DB per session)
 ```
+
+The two root modules `security_engine.py` and `security_controls.py` are kept
+only as compatibility shims: they rebind `sys.modules` to the canonical package
+modules so older imports and monkeypatch targets keep working. New code should
+import from `app.security` and `app.controls`.
 
 ## Run
 
@@ -148,6 +177,62 @@ Tool calling uses the OpenAI-native shape, so agent loops pass through unchanged
 Both the assistant turn's `content: null` and the `tool` role are accepted. Verify
 transport fidelity at any time with `python tools/check_openai_compat.py`
 (exit 0 = drop-in compatible).
+
+### OpenAI Responses API
+
+`POST /api/v1/responses` accepts the Responses API wire shape: `input` as a
+string or an item list (messages with `input_text` / `output_text` content
+blocks, `function_call` and `function_call_output` items), optional
+`instructions`, and an explicit whitelist of standard fields (`temperature`,
+`top_p`, `max_output_tokens`, `tools`, `tool_choice`, `parallel_tool_calls`,
+`reasoning`, `text`, `truncation`, `store`, `metadata`, `include`, `user`,
+`service_tier`). `external_context` is accepted as a gateway extension exactly
+like on chat completions.
+
+It runs the same request pipeline (injection detection, custom rules, tool
+permission and behaviour-risk checks on `function_call` items) and the same
+response-side DLP over `output[].content[].text` and `function_call.arguments`.
+For streams, deltas pass through the hold-back scanner **and** the terminal
+events that repeat the full text (`response.output_text.done`,
+`response.function_call_arguments.done`, `response.completed`) are rewritten
+with the sanitized text; block mode emits an `event: error` frame and stops.
+Simulated mode produces a valid non-streaming response and event sequence for
+local demos.
+
+The upstream URL is derived from `SHADOW_AGENT_UPSTREAM_BASE_URL`
+(`{base}/v1/responses`, or `{base}/responses` when the base ends in `/v1`);
+override it with `SHADOW_AGENT_UPSTREAM_RESPONSES_URL`. The compatibility gate
+covers this endpoint too: `python tools/check_openai_compat.py`.
+
+### Anthropic Messages API
+
+`POST /api/v1/messages` accepts the Anthropic Messages shape: `messages` with
+string or block-list content (`text`, `tool_use`, `tool_result`, ...),
+`system` as a string or text-block list, `max_tokens`, and the standard
+`temperature` / `top_p` / `top_k` / `stop_sequences` / `tools` / `tool_choice`
+/ `thinking` / `metadata` / `service_tier` whitelist. Point an Anthropic SDK at
+`base_url = http://host/api` (it calls `{base}/v1/messages`); authentication
+accepts both `x-api-key` and `Authorization: Bearer` and maps to the same
+managed key / tenant context. The client's `anthropic-version` header is
+forwarded upstream.
+
+The request runs the shared pipeline — last user text, full conversation
+history, `tool_use` inputs and `tool_result` outputs are inspected; `tool_use`
+blocks in assistant history go through tool permission and behaviour-risk
+checks. Response DLP covers `content[].text` and the string leaves of
+`content[].tool_use.input`, both buffered and streamed (`text_delta` and
+`input_json_delta`, with withheld tails flushed as a synthetic
+`content_block_delta` before `content_block_stop`).
+
+Errors use the Anthropic envelope (`{"type":"error","error":{"type":...,
+"message":...}}`, including 400 validation, 401, 429 and 5xx). A ShadowAgent
+intercept keeps its decision fields inside `error` (`type` is
+`shadow_agent_intercepted`; `request_id`, `layer`, `reason`, `risk_score`,
+`matched_rules`, ... are preserved). Simulated mode emits a valid Message
+object and event sequence. The upstream URL derives from
+`SHADOW_AGENT_UPSTREAM_BASE_URL` (`{base}/v1/messages`); override with
+`SHADOW_AGENT_UPSTREAM_MESSAGES_URL`. Acceptance gate:
+`python tools/check_anthropic_compat.py`.
 
 ### Tool permission policy
 
@@ -635,10 +720,9 @@ Then `/api/v1/chat/completions` will:
 
 For production deployments, set `SHADOW_AGENT_ALLOW_SIMULATED_RESPONSES=false`.
 
-If you need a custom database target, you can also set:
-
-- `SHADOW_AGENT_DATABASE_PATH`
-- `SHADOW_AGENT_DATABASE_URL`
+If you need a custom database target, set `SHADOW_AGENT_DATABASE_PATH` for an
+embedded SQLite file (default) or `SHADOW_AGENT_DATABASE_URL` for PostgreSQL
+(see "PostgreSQL" under Database Migrations below).
 
 ## Managed API Keys
 
@@ -711,6 +795,20 @@ pip install -r requirements-dev.txt
 python -m pytest tests
 ```
 
+Static gates (pinned in `requirements-dev.txt`, both run in the `backend-tests`
+CI job):
+
+```powershell
+python -m ruff check .   # bug/import rules + import sorting across backend/
+python -m mypy           # typed core listed under [tool.mypy] files in pyproject.toml
+```
+
+`ruff` covers the whole backend (config in `pyproject.toml`). `mypy` runs on the
+typed core — `app/security`, `app/controls`, and the newer usage/greyband/
+compat/pipeline modules — with `follow_imports = "silent"` so partially
+annotated legacy modules do not fail the gate. Extend the `files` list as more
+modules are annotated.
+
 For a quick end-to-end wiring check without a live server (boots the real ASGI
 app through `TestClient`, no port bound, no network touched):
 
@@ -732,18 +830,14 @@ security hardening regressions (conversation-history injection blocking,
 instant JWT revocation, login lockout, approval state machine, admin action
 audit trail).
 
-The legacy scripts remain as ad-hoc probes against a running server:
-
-```powershell
-python test_gateway.py
-python test_integration.py
-```
+The old ad-hoc `test_gateway.py` / `test_integration.py` scripts at the
+backend root have been removed; their coverage lives in `tests/` and runs in
+the same pytest command above.
 
 ## Database Migrations (Alembic)
 
-Schema changes are versioned under `alembic/versions/`. The runtime still
-self-initializes via `create_all`, but production deployments should drive
-schema changes through migrations:
+Schema changes are versioned under `alembic/versions/`. Production deployments
+drive schema changes through migrations:
 
 ```powershell
 python -m alembic upgrade head                        # apply pending migrations
@@ -755,6 +849,329 @@ Existing databases created before Alembic was introduced are already stamped
 at the baseline revision. The container entrypoint runs `upgrade head` before
 starting uvicorn, and the database URL is resolved from the same environment
 variables as the app (`SHADOW_AGENT_DATABASE_URL` / `SHADOW_AGENT_DATABASE_PATH`).
+
+### Runtime schema policy (`SHADOW_AGENT_RUNTIME_DDL`)
+
+Runtime schema changes are controlled by `SHADOW_AGENT_RUNTIME_DDL`:
+
+| value | SQLite (default database) | PostgreSQL |
+| --- | --- | --- |
+| `auto` (default) | self-initialize: `create_all` + lightweight legacy migrations + request_id backfill | **verify only**: no DDL; `alembic_version` must exist and equal the migration head, otherwise startup fails fast with an explicit `alembic upgrade head` message |
+| `always` | runtime DDL (same as auto) | runtime DDL on any dialect — disposable test databases only |
+| `never` | verify only | verify only |
+
+On PostgreSQL the default is therefore Alembic-managed: a fresh server starts
+solely from `python -m alembic upgrade head`, and ``main`` never runs
+`create_all` or `ALTER TABLE`. The import-time default seeding still runs under
+the PostgreSQL advisory lock (`startup_bootstrap_lock()`), so multiple workers
+can start together without DDL/seed races. The test fixture sets
+`SHADOW_AGENT_RUNTIME_DDL=always` because it rebuilds a disposable database
+from `Base.metadata`; `tools/ha_smoke.py` boots two real instances against
+PostgreSQL with the production default, exercising verify-only startup.
+
+Migration rollback is pinned in tests and CI: `alembic upgrade head` →
+`alembic check` → `alembic downgrade base` → `alembic upgrade head` →
+`alembic check` runs on PostgreSQL in `backend-tests-postgres`, and
+`tests/test_migration_roundtrip.py` runs the same roundtrip plus a populated
+downgrade path (`tests/test_policy_migration.py`) on SQLite.
+
+### PostgreSQL
+
+SQLite remains the default (`SHADOW_AGENT_DATABASE_PATH`). PostgreSQL is
+supported as a first-class target:
+
+1. Install the driver extra: `pip install -r requirements-postgres.txt`
+   (adds `psycopg[binary]`).
+2. Set `SHADOW_AGENT_DATABASE_URL=postgresql://user:pass@host:5432/db`.
+   `postgres://` and bare `postgresql://` URLs are normalized to
+   `postgresql+psycopg://`; an explicit driver (`postgresql+psycopg2://`)
+   passes through untouched.
+3. Apply migrations: `python -m alembic upgrade head` (the container
+   entrypoint does this automatically).
+
+Compose overlay (leaves the SQLite default untouched):
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+```
+
+The overlay adds a `postgres:16-alpine` service with a healthcheck and named
+volume, builds the backend image with `INSTALL_POSTGRES=true`, and sets
+`SHADOW_AGENT_DATABASE_URL`. Override the defaults with
+`SHADOW_AGENT_POSTGRES_USER` / `SHADOW_AGENT_POSTGRES_PASSWORD` /
+`SHADOW_AGENT_POSTGRES_DB` / `SHADOW_AGENT_POSTGRES_PORT` (host port defaults
+to loopback `55432`).
+
+The CI job `backend-tests-postgres` runs `alembic upgrade head`,
+`alembic check`, then the full pytest suite against PostgreSQL 16 by setting
+`SHADOW_AGENT_TEST_DATABASE_URL`. The test conftest maps that variable onto
+`SHADOW_AGENT_DATABASE_URL` and drops/recreates the schema for a clean run:
+
+```powershell
+$env:SHADOW_AGENT_TEST_DATABASE_URL = "postgresql+psycopg://shadowagent:shadowagent@127.0.0.1:55432/shadowagent"
+python -m pytest tests
+```
+
+SQLite-only helpers (`tools/sqlite_backup.py`) do not apply to PostgreSQL.
+
+#### PostgreSQL backup & restore drill
+
+Use `tools/pg_backup_restore.py` (custom-format `pg_dump` / `pg_restore`).
+It verifies table set, Alembic revision, per-table row counts/min/max ids and
+the business keys of organizations, security policies and tool policies:
+
+```powershell
+# full drill: backup -> create target DB (optional) -> restore -> verify
+python tools/pg_backup_restore.py drill `
+  --source-url postgresql+psycopg://user:pass@127.0.0.1:55432/shadowagent `
+  --target-url postgresql+psycopg://user:pass@127.0.0.1:55433/shadowagent_restore `
+  --backup-file C:\temp\shadowagent.dump `
+  --create-target-db
+
+# individual steps
+python tools/pg_backup_restore.py backup  --database-url <src-url> --output <file>
+python tools/pg_backup_restore.py restore --database-url <dst-url> --input <file>
+python tools/pg_backup_restore.py verify  --source-url <src-url> --target-url <dst-url>
+```
+
+- `--target-url` is destructive (restore uses `--clean --if-exists`); always
+  point it at an isolated database. The tool refuses when source and target
+  resolve to the same host/port/database.
+- `pg_dump`/`pg_restore` come from `--pg-bin-dir` or `PATH`. On hosts without
+  PostgreSQL client tools (including CI and local Docker-only setups), pass
+  `--docker-image postgres:16-alpine`: the tool runs the client in a container,
+  mounts the backup directory, and rewrites loopback hosts to
+  `host.docker.internal` so mapped host ports remain reachable.
+- Drill procedure: schedule regular `pg_dump` (or `pgBackRest` for PITR),
+  restore into an isolated database, run `verify` (or `drill`), compare row
+  counts and business keys, then record the recovery runbook/RTO; switch the
+  application connection only after verification passes. Backups contain the
+  same sensitive audit/account data, so keep encryption and retention aligned
+  with the database.
+- `backend-tests-postgres` CI runs the full drill against the test database
+  after the pytest suite.
+
+#### PostgreSQL operations: slow queries & indexes
+
+- Enable `pg_stat_statements` (`shared_preload_libraries = 'pg_stat_statements'`
+  then `CREATE EXTENSION pg_stat_statements` on managed services that permit
+  it) and review heavy statements before tuning the pool:
+
+  ```sql
+  SELECT calls, mean_exec_time, total_exec_time, query
+  FROM pg_stat_statements
+  ORDER BY total_exec_time DESC
+  LIMIT 20;
+  ```
+
+- Retention cleanup deletes in bounded batches (500 rows, at most 200 batches
+  per table per cycle) selecting by `timestamp` order so the timestamp indexes
+  are used; each table's retention timestamp column is index-guarded by
+  `tests/test_retention.py`. On large tables watch `pg_stat_statements` and lock
+  waits for the first cleanup run and schedule it off-peak if needed.
+- `/ready` reports the stamped Alembic revision vs head and DB connectivity;
+  wire it to your load balancer. Slow-query dashboards should include
+  `/api/v1/logs`, `/api/v1/usage/summary` and the retention DELETE statements.
+- **Re-measure the connection pool before running PostgreSQL or multiple
+  workers** — the 20+40 SQLite sizing is not transferable (see `_pool_kwargs`
+  in `database.py`); tune it with `SHADOW_AGENT_DB_POOL_SIZE`,
+  `SHADOW_AGENT_DB_MAX_OVERFLOW` and `SHADOW_AGENT_DB_POOL_TIMEOUT`. A measured
+  PostgreSQL + 2-worker baseline is recorded in the High Availability section.
+
+## Usage & Cost
+
+Every successful upstream model response that reports token usage (chat
+completions, OpenAI Responses, Anthropic Messages — buffered or streamed) is
+recorded in `usage_records`: `org_id`, `api_key_id` / `key_prefix` (never the
+secret), `endpoint`, `model`, `prompt_tokens`, `completion_tokens`,
+`total_tokens`, `estimated_cost`, `created_at`. Prompts and completions are
+never stored in this table, and blocked/failed requests are not recorded.
+
+`GET /api/v1/usage/summary` (admin only) returns totals for a half-open time
+window plus `by_model`, `by_key` and `by_org` breakdowns:
+
+```
+GET /api/v1/usage/summary?since=2026-01-01T00:00:00Z&until=2026-02-01T00:00:00Z&group_limit=50
+```
+
+Defaults to the last 7 days; `group_limit` is 1–200. Each group reports
+`requests`, `prompt_tokens`, `completion_tokens`, `total_tokens`,
+`estimated_cost_usd` and `unpriced_requests`. Tenant isolation is strict:
+platform principals see every organization, an org-scoped admin only sees its
+own organization's rows (`usage_records.org_id`).
+
+Cost is estimated from `SHADOW_AGENT_MODEL_PRICING` (USD per million tokens):
+
+```env
+SHADOW_AGENT_MODEL_PRICING={"gpt-4o":{"input_per_million":2.5,"output_per_million":10.0}}
+```
+
+A model without a configured price stores `estimated_cost = NULL` and counts
+toward `unpriced_requests` — unpriced means unknown, not free. Prometheus
+exposes `shadow_agent_usage_requests_total{endpoint,model}`,
+`shadow_agent_usage_tokens_total{model,kind}` and
+`shadow_agent_usage_cost_usd_total{model}`; the model label is bounded (64
+distinct values then `other`) unless `SHADOW_AGENT_METRICS_MODEL_ALLOWLIST`
+enumerates it. Rows are purged by retention via
+`SHADOW_AGENT_USAGE_RETENTION_DAYS` (defaults to the global log retention).
+
+`GET /api/v1/usage/export` (admin only) streams the same tenant-scoped window
+as CSV (`created_at, request_id, org_id, api_key_id, key_prefix, endpoint,
+model, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd`),
+capped at 50,000 rows (`X-Shadow-Agent-Truncated: true` when clipped). Unpriced
+rows leave `estimated_cost_usd` empty; the console's 用量与成本 view downloads
+this file with its current time window.
+
+### Budgets & Quotas
+
+`budget_policies` adds token / cost caps on top of usage accounting. A policy
+matches traffic by optional selectors — `org_id`, `api_key_id`, `model`
+(`null` = any) — and enforces a UTC `day` or calendar `month` period with
+`token_limit` and/or `cost_limit_usd` (at least one required),
+`soft_threshold_percent` (1–100, default 80) and `enabled`. Scope selectors
+are immutable after creation; only `name`, `period`, limits, soft threshold
+and `enabled` can be patched.
+
+The request order is fixed: authentication → data-plane rate limiting → budget
+check → security detection → upstream forwarding. `POST /analyze` and
+`/tools/authorize` are not budgeted. When the current period reaches a hard
+limit (`tokens >= token_limit`, or priced `cost_usd >= cost_limit_usd`), model
+requests (`/chat/completions`, `/responses`, `/messages`) are rejected before
+security detection and upstream with HTTP **402** + `Retry-After` (seconds
+until the period resets), distinct from the 429 rate limiter:
+
+```json
+{"error": "budget_exceeded", "message": "Budget 'daily cap' has reached its day tokens limit.",
+ "dimension": "budget", "budget_id": 3, "budget_name": "daily cap",
+ "limit_dimension": "tokens", "used": 100, "limit": 100,
+ "period": "day", "period_key": "day:2026-12-31",
+ "reset_at": "2027-01-01T00:00:00+00:00", "request_id": "..."}
+```
+
+`/api/v1/messages` wraps the same fields in the Anthropic error envelope
+(`error.type = "budget_exceeded"`). Each rejection writes an `AuditLog` row
+(`triggered_rule_name="budget_exceeded"`, `risk_level="info"`) and increments
+`shadow_agent_budget_rejected_total{dimension}`. Crossing the soft threshold
+emits exactly one `AlertEvent` ("Budget threshold reached") and one webhook
+event (`type="budget_threshold"`, `threat_type="Budget Threshold"`,
+`category="budget"`, `layer="budget"`, `action_taken="Alerted"`,
+`alert_id="budget-soft:<id>:<period_key>"`) per budget per period; the claim
+is an atomic conditional UPDATE on `last_soft_alert_period`, so concurrent
+replicas cannot double-alert.
+
+Unpriced models (`estimated_cost = NULL`) never trip a cost-only limit: cost
+checks only see priced rows, so unpriced traffic is governed by token limits
+(unknown is not zero). Period aggregates are backed by
+`(org_id, created_at)` / `(api_key_id, created_at)` indexes on
+`usage_records` and cached in-process for
+`SHADOW_AGENT_BUDGET_CACHE_SECONDS` (default 5, `0` disables); `record_usage`
+and budget CRUD invalidate the local cache. Consistency boundary: usage is
+recorded *after* a response is delivered and each replica caches for up to
+the TTL, so a request can overshoot a hard limit by one response (or roughly
+TTL worth of concurrent traffic across replicas) before the next check
+rejects. Budgets are a cost guardrail with eventual enforcement, not an exact
+pre-charge ledger.
+
+Admin API (`/api/v1/budgets`; reads need an admin role, mutations also need
+an org owner/admin role):
+
+- `GET /api/v1/budgets` — visible policies with live period `status`
+  (`period_key`, `tokens_used`, `cost_usd_used`, `unpriced_requests`,
+  `token_usage_percent`, `cost_usage_percent`, `soft_threshold_reached`,
+  `hard_limit_exceeded`). Platform principals see all; org admins see their
+  own org plus read-only platform rows (`can_manage=false`).
+- `POST /api/v1/budgets` — create; org admins are forced into their own
+  organization, `api_key_id` must belong to that organization; platform admins
+  may target an org or create global (`org_id=null`) rows.
+- `PATCH /api/v1/budgets/{id}` — edit mutable fields; changing `org_id` /
+  `api_key_id` / `model` returns 400 `budget_scope_immutable`; clearing both
+  limits returns 400 `budget_limit_required`.
+- `DELETE /api/v1/budgets/{id}` — delete.
+
+Mutations are audited as `budget_created` / `budget_updated` /
+`budget_deleted`. The console adds two views under 成本治理: 用量与成本
+(time window, model/key/org tables, unpriced warning, CSV export) and 预算与配额
+(create/edit/delete with live usage bars and threshold chips).
+
+## Grey-band Review Loop (Monitored → corpus candidates)
+
+Production traffic the semantic layer / DLP *allowed but flagged* is stored as
+`InterceptLog(action_taken="Monitored")`. The grey-band endpoints turn those
+events into a labeled candidate queue for the semantic corpus — this loop
+never changes thresholds, weights, or any live decision:
+
+- `GET /api/v1/greyband/candidates` — newest-first, cursor-paginated list of
+  Monitored events scoped to the admin's organization (`org_id IS NULL`
+  platform rows are visible too). Filters: `since` / `until`, `min_score` /
+  `max_score` (decoded from `details.risk_score`, inclusive), `language`
+  (`zh` / `en` / `other`), `labeled=true|false`. Score/language/labeled
+  filters apply within a page, so a page may return fewer than `limit` rows
+  while `next_cursor` still advances — keep paging until it is null.
+- `POST /api/v1/greyband/labels` — `{intercept_log_id, human_label:
+  attack|benign|unsure, note?}` upserts the single label per event (audited as
+  `greyband_labeled`); only Monitored events visible to the admin can be
+  labeled.
+- `GET /api/v1/greyband/export` — JSONL (`application/x-ndjson`); defaults to
+  labeled rows (`labeled=true`), supports `labeled=false` for the unlabeled
+  queue, skips `unsure` unless `include_unsure=true`, and re-redacts `text`
+  with the current `SHADOW_AGENT_LOG_REDACT` policy. Each line carries
+  `text`, `label`, `corpus_label` (`attack` → `injection`), `score`,
+  `language`, `layer`, `reason`, `event_id`, `request_id`, `labeled_by`,
+  `labeled_at`, `note`. The console export and CLI export share
+  `build_export_record`, so the same event serializes to the exact same JSONL
+  object.
+- `GET /api/v1/greyband/stats` — drift observation for a half-open window
+  (defaults to the last 7 days; same tenant visibility as `/candidates`):
+  `total_events`, `action_counts` (`Blocked` / `Monitored` / `Redacted`),
+  `monitored_events`, `model_responses` (visible `usage_records` rows),
+  `grey_band_rate` (`monitored_events / model_responses`),
+  `monitored_share` (`monitored_events / total_events`), `labels`
+  (`attack` / `benign` / `unsure` / `unlabeled`), `benign_feedback` +
+  `false_positive_rate` (benign = false-positive feedback),
+  `score_histogram` (ten 0.1-wide buckets), `by_language` (`zh` / `en` /
+  `other`), `by_layer`, `by_rule` (reason/rule distribution) and `truncated`
+  when more than 50,000 Monitored rows needed sampling.
+
+Candidate rows also carry `note` and `labeled_at` for the console editor.
+Label rows live in `greyband_labels` (`uq_greyband_label_event` = one label per
+event, `text_excerpt` stores the redacted prompt copy).
+
+The console adds **监控 → 灰带标注**: a drift panel (grey-band rate, label /
+benign-feedback counts, score/language/rule distributions) and the review
+queue with time / score / language / labeled filters, one-click
+`attack` / `benign` / `unsure` labeling plus note, batch JSONL export
+(labeled or unlabeled queue) and a jump to the matching intercept log. Access
+uses the same admin auth and tenant scoping as the API (org admins see their
+organization plus platform-shared rows; foreign events remain invisible).
+
+Data flywheel SOP (full checklist:
+[`docs/greyband-flywheel-sop.md`](../docs/greyband-flywheel-sop.md)):
+
+1. Label and export in the console (or via CLI
+   `python tools/export_greyband_candidates.py --output greyband.jsonl --attack-texts-output attacks.txt`);
+2. Human review → merge reviewed texts into `app/semantic_corpus.py` as
+   `("injection"|"benign", "greyband", text)` tuples (`unsure` excluded);
+3. Pre-merge single-variable guard (read-only, exit 1 on any language loss):
+   `python tools/ablate_language_coverage.py --extra attacks.txt`;
+4. Post-merge gate: `python tools/corpus_gate.py` runs the per-language coverage
+   matrix, the char-n-gram scope ablation (v3 vs v4), retrains nothing by hand
+   but checks held-out fused/ml precision & recall, probe ceiling and known
+   false-positive register against `docs/benchmarks/semantic-baseline.json`.
+   Any regression prints `REGRESSION:` lines, exits 1 and leaves the baseline
+   and benchmark doc untouched; on pass it rewrites the baseline snapshot and
+   regenerates `docs/benchmarks/injection-detection.md` via
+   `tools/bench_semantic.py`. `--check` compares only; `--init-baseline`
+   explicitly resets the reference after review.
+
+Drift metrics are exposed on `/metrics` (see below):
+`shadow_agent_greyband_events_total{layer,language}`,
+`shadow_agent_greyband_labels_total{label}` (`benign` = false-positive
+feedback), `shadow_agent_greyband_rate` (process-lifetime Monitored events /
+model responses; windowed rates come from `/api/v1/greyband/stats`) and
+`shadow_agent_greyband_score_bucket/sum/count`. Review the grey-band rate and
+benign-feedback trend weekly; trigger the B4 upgrade evaluation only when
+same-class misses cluster and corpus additions show reproducible negative
+transfer.
 
 ## Metrics
 
@@ -778,6 +1195,20 @@ endpoints):
 - `shadow_agent_dlp_actions_total{scope,action}` and
   `shadow_agent_dlp_matches_total{scope}` — response-side DLP actions and
   pattern matches per scan scope (`content`, `tool_arguments`).
+- `shadow_agent_budget_usage_ratio{budget_id,scope,period,dimension}`,
+  `shadow_agent_budget_rejected_total{dimension}` and
+  `shadow_agent_budget_soft_alerts_total` — budget governance: the latest
+  evaluated usage fraction per limit (`dimension` is `tokens` or `cost_usd`;
+  `scope` is `global`, `org:<id>`, `key:<id>`, `model:<name>` or a `+`-joined
+  combination), hard-limit rejections, and soft-threshold alerts.
+- `shadow_agent_greyband_events_total{layer,language}`,
+  `shadow_agent_greyband_labels_total{label}`,
+  `shadow_agent_greyband_rate` and
+  `shadow_agent_greyband_score_bucket/sum/count{le}` — grey-band drift:
+  Monitored events by layer/language, human labels (`benign` = false-positive
+  feedback), process-lifetime Monitored-to-response ratio, and Monitored risk
+  score histogram. Windowed, DB-backed rates and distributions come from
+  `GET /api/v1/greyband/stats`.
 - `shadow_agent_db_pool_connections{state}`, `..._capacity`,
   `..._checkouts_total`, `..._max_in_use_since_start`,
   `..._saturated_checkouts_total`, `..._timeout_total` — connection-pool state.
@@ -823,10 +1254,14 @@ replay runs 180 days, audit logs 365 days. Override globally with
 `SHADOW_AGENT_INTERCEPT_LOG_RETENTION_DAYS` /
 `SHADOW_AGENT_AUDIT_LOG_RETENTION_DAYS` /
 `SHADOW_AGENT_ALERT_RETENTION_DAYS` /
-`SHADOW_AGENT_REPLAY_RETENTION_DAYS` (set to `0` to keep a table forever).
+`SHADOW_AGENT_REPLAY_RETENTION_DAYS` /
+`SHADOW_AGENT_USAGE_RETENTION_DAYS` (set to `0` to keep a table forever).
 The job runs at startup and then every
 `SHADOW_AGENT_RETENTION_CLEANUP_INTERVAL_SECONDS` (default 3600, min 60),
-deleting in bounded batches so large first runs cannot lock the database.
+deleting in bounded batches ordered by the indexed timestamp column
+(500 rows per batch, at most 100k rows per table per cycle) with primary-key
+`DELETE ... WHERE id IN (...)`, so large first runs cannot lock the database
+or force full-table scans.
 
 ## Performance Testing
 
@@ -941,20 +1376,132 @@ indistinguishable (0.3 ms vs 0.1 ms), so this buys insurance, not speed.
   concluding anything about this path on different hardware; the machine's
   scheduler jitter, not the logging code, sets the floor.
 
+## Rate Limiting & Quotas
+
+Two limiter tiers share the same backend (in-memory by default, Redis when
+`SHADOW_AGENT_REDIS_URL` is set):
+
+- **Control plane** (`/api/v1/logs`, `/api/v1/api-keys`, console routes, ...):
+  per client IP + method + path, `SHADOW_AGENT_RATE_LIMIT_PER_MINUTE` (default
+  60) and `SHADOW_AGENT_LOG_RATE_LIMIT_PER_MINUTE` (default 20 for
+  `/api/v1/logs`). The client IP is the socket peer unless
+  `SHADOW_AGENT_TRUST_PROXY_HEADERS=true`, in which case the right-most
+  `X-Forwarded-For` entry (the one the trusted reverse proxy appended) is used,
+  falling back to `X-Real-IP`. Leave it off when clients can reach the gateway
+  directly — the header is otherwise attacker-rotatable.
+- **Data plane** (`/api/v1/chat/completions`, `/api/v1/responses`,
+  `/api/v1/messages`, `/api/v1/analyze`, `/api/v1/tools/authorize`,
+  `/api/v1/models`): enforced after authentication, per API key.
+  `SHADOW_AGENT_KEY_RATE_LIMIT_PER_MINUTE` overrides the budget and falls back
+  to `SHADOW_AGENT_RATE_LIMIT_PER_MINUTE` when unset. When the key belongs to an
+  organization, `SHADOW_AGENT_ORG_RATE_LIMIT_PER_MINUTE` (default `0` =
+  disabled) adds an aggregate cap across all keys of that tenant.
+
+A rejected call returns HTTP 429 with `Retry-After`, the same JSON envelope as
+before (`error`, `message`, `retry_after_seconds`) plus `dimension`
+(`key` / `org` / `ip`). Rejections do not write intercept logs — they are
+counted in Prometheus as `shadow_agent_rate_limited_total{dimension=...}`.
+
 ## High Availability / Multi-Instance
 
-The rate limiter and login lockout are process-local by default. To run
-multiple gateway replicas behind a load balancer, share that state in Redis:
+Single process is the default and all state is process-local. To run multiple
+workers (`uvicorn --workers N`) or replicas behind a load balancer, externalize
+the shared state:
 
-1. `pip install -r requirements-redis.txt` (or build the image with
-   `--build-arg INSTALL_REDIS=true` / compose `SHADOW_AGENT_ENABLE_REDIS=true`)
-2. Set `SHADOW_AGENT_REDIS_URL=redis://host:6379/0`
+1. **Redis** — `pip install -r requirements-redis.txt` (or build the image with
+   `--build-arg INSTALL_REDIS=true`; compose overlay `docker-compose.ha.yml`
+   builds it and starts `redis:7-alpine`) and set
+   `SHADOW_AGENT_REDIS_URL=redis://host:6379/0`.
+   Shared through Redis:
+   - control-plane IP rate limit **and** data-plane per-key/per-org quotas;
+   - console login failure lockout;
+   - SSE event fan-out between instances (Pub/Sub channel `shadow_agent:events`;
+     each envelope carries the origin instance id, so a replica dispatches its
+     own event locally and ignores the echo);
+   - webhook alert queue (`shadow_agent:alerts:queue`, consumed exclusively via
+     `BLPOP`) plus a `SET NX EX` idempotency key so the same alert is delivered
+     at most once across replicas.
 
-`GET /health` reports the active backend as `"shared_state": "redis"|"memory"`
-so misconfiguration is observable. Redis failures at runtime degrade fail-open
-(availability over throttle precision) with error logs. Multi-instance
-deployments must also move SQLite to a shared filesystem or switch
-`SHADOW_AGENT_DATABASE_URL` to a client-server database.
+   Without Redis every component falls back to its in-memory single-instance
+   implementation. Redis failures at runtime degrade fail-open with error logs
+   (availability over throttle precision / push completeness).
+2. **Client-server database** — use PostgreSQL (`SHADOW_AGENT_DATABASE_URL`;
+   see the PostgreSQL section). SQLite is not suitable for concurrent writer
+   processes across replicas. On PostgreSQL the import-time bootstrap
+   (`create_all` + default seeding) is serialized with a `pg_advisory_lock`, so
+   several workers can start against the same database safely. Run
+   `alembic upgrade head` once before scaling out; the container entrypoint
+   runs it before starting workers, and with multiple containers prefer a
+   single migration Job/init step before rolling replicas.
+3. **Workers** — the container entrypoint runs
+   `uvicorn main:app --workers ${SHADOW_AGENT_WORKERS:-1}`. `docker-compose.ha.yml`
+   adds Redis + 2 workers (combine with the PostgreSQL overlay):
+
+   ```powershell
+   docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.ha.yml up -d --build
+   ```
+
+4. **Probes** — keep them separate:
+   - `GET /health` is liveness only: cheap, no I/O, `200` while the process
+     serves. It reports `"shared_state": "redis"|"memory"` for visibility.
+   - `GET /ready` is readiness: `200` only when the database answers
+     `SELECT 1`, the database's `alembic_version` matches the bundled migration
+     head (databases created by the runtime `create_all` path report
+     `state: "unmanaged"` and stay ready for dev/SQLite), and — when
+     `SHADOW_AGENT_REDIS_URL` is configured — Redis answers `PING`. An
+     unreachable configured Redis returns `503` so the orchestrator removes the
+     instance instead of letting it silently run on memory state. Example:
+
+     ```json
+     {
+       "status": "ready",
+       "service": "shadow-agent-gateway",
+       "checks": {
+         "database": {"ok": true, "backend": "postgresql"},
+         "schema": {"ok": true, "state": "current", "revision": "a9b8c7d6e5f4", "head": "a9b8c7d6e5f4"},
+         "shared_state": {"ok": true, "backend": "redis", "configured": true}
+       }
+     }
+     ```
+
+5. **Console JWT revocation** — console requests still re-check the user and
+   organization membership in the database (primary-key lookup) so disabling a
+   user remains effective on the very next request on any instance; no shared
+   revocation list is required.
+
+6. **Verification** — CI jobs `backend-tests-redis` (shared-state +
+   multi-instance tests) and `backend-ha-smoke` run the two-instance drill.
+   Locally:
+
+   ```powershell
+   # two instances + PG + Redis: ready, shared login lockout, shared rate limit,
+   # cross-instance SSE, exactly-once webhook alert, surviving instance after kill
+   python tools/ha_smoke.py --database-url postgresql+psycopg://user:pass@127.0.0.1:55432/shadowagent --redis-url redis://127.0.0.1:56379/0 --reset-schema
+
+   $env:SHADOW_AGENT_REDIS_TEST_URL = "redis://127.0.0.1:56379/15"
+   python -m pytest tests/test_shared_state.py tests/test_multi_instance.py tests/test_rate_limits.py
+   ```
+
+7. **Connection-pool baseline (PostgreSQL + 2 workers)** — measured on the
+   development machine against `postgres:16-alpine` + `redis:7-alpine` with
+   `uvicorn --workers 2` and `perf_gate.py --base-url ...` (default 20+40 pool
+   per worker). Hardware-dependent, single run; use as a reference and
+   **re-measure for the target topology — never copy 20+40 blindly**:
+
+   | scenario | requests | rps | p50 (ms) | p95 (ms) |
+   | --- | ---: | ---: | ---: | ---: |
+   | stress: chat @ c=32 (10s) | 1477 | 133.1 | 204.0 | 341.9 |
+   | shape: health @ c=8 | 9587 | 605.3 | 8.4 | 36.2 |
+   | shape: chat @ c=8 | 1937 | 121.8 | 88.6 | 118.0 |
+   | shape: injection @ c=8 | 1593 | 100.0 | 99.6 | 164.8 |
+   | shape: analyze @ c=8 | 1626 | 99.8 | 88.9 | 164.4 |
+   | shape: logs @ c=8 | 4955 | 308.2 | 24.9 | 37.7 |
+
+   All 7 relative criteria passed (no 5xx/timeouts, blocked/allowed p95 ratio
+   1.40x, `/health` 26.3 ms post-load, pool `timeout_total=0`,
+   `saturated_checkouts=0`, `max_in_use=9`). Metrics are per-process: scraping
+   `/metrics` hits one worker, so aggregate pool headroom across workers must
+   be judged per process and re-tested under the real load balancer.
 
 ## Docker
 
@@ -984,9 +1531,12 @@ pepper) fail fast when missing. See the root `.env.example` for all variables.
   patterns) and compiled patterns are cached.
 - Intercept logs store `request_id` in an indexed column; replays use that
   index instead of scanning the whole table.
+- Model endpoints are rate-limited per authenticated API key (plus an optional
+  per-organization aggregate cap); the old IP+path bucket only covers
+  control-plane routes. See "Rate Limiting & Quotas".
 
 ## Broken Access Control Probe
 
 ```powershell
-python broken_access_control_probe.py --base-url http://127.0.0.1:8000
+python tools\broken_access_control_probe.py --base-url http://127.0.0.1:8000
 ```

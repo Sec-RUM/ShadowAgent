@@ -9,6 +9,11 @@ from sqlalchemy.orm import Session
 
 from app.audit import _record_admin_action
 from app.auth_helpers import _principal_label, _require_platform_role
+from app.controls import (
+    Principal,
+    generate_managed_api_key,
+    require_admin,
+)
 from app.monitoring import descending_page
 from app.schemas import ManagedApiKeyCreateRequest, ManagedApiKeyRotateRequest
 from app.serializers import (
@@ -24,11 +29,6 @@ from app.tenancy import (
 from app.utils import utc_now
 from database import get_db
 from models import ManagedApiKey
-from security_controls import (
-    Principal,
-    generate_managed_api_key,
-    require_admin,
-)
 
 router = APIRouter(prefix="/api/v1/api-keys", tags=["api-keys"])
 

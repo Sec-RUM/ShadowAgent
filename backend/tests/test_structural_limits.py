@@ -15,7 +15,7 @@ from __future__ import annotations
 import pytest
 
 from app import semantic
-from app.semantic import extract_features, semantic_threshold, score_text
+from app.semantic import extract_features, score_text, semantic_threshold
 from app.semantic_corpus import BENIGN_CALIBRATION_PROBES, CORPUS
 from app.semantic_limit_probes import MENTION_VS_USE_PAIRS, injection_probes
 from security_engine import semantic_intent_check

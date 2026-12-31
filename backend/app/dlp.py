@@ -27,13 +27,13 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from app.alerts import enqueue_alert
+from app.controls import redact_sensitive_assignments, sanitize_json
 from app.custom_rules import RuleHit, enabled_rules, match_rules
 from app.events import publish_event
-from app.metrics import record_dlp_scan
+from app.metrics import record_dlp_scan, record_greyband_event
+from app.security import AuditDecision
 from database import SessionLocal
 from models import AlertEvent, CustomRule, InterceptLog
-from security_controls import redact_sensitive_assignments, sanitize_json
-from security_engine import AuditDecision
 
 logger = logging.getLogger("shadow_agent.dlp")
 
@@ -316,6 +316,13 @@ def _log_dlp_event(
     try:
         risk = outcome.max_risk()
         severity = "high" if risk >= 0.9 else ("medium" if risk >= 0.75 else "low")
+        if action_taken == "Monitored":
+            # Local import: app.greyband imports this module for redact_for_log.
+            from app.greyband import detect_language
+
+            record_greyband_event(
+                layer=_DLP_LAYER, language=detect_language(excerpt), score=risk
+            )
         log_details = {
             "request_id": request_id,
             "layer": _DLP_LAYER,
@@ -437,6 +444,141 @@ def _iter_message_segments(
     return segments
 
 
+def _iter_responses_segments(
+    data: dict[str, Any],
+) -> list[tuple[str, str, Callable[[str], None]]]:
+    """Model-output text segments inside an OpenAI Responses object.
+
+    A Responses payload carries ``output[]`` instead of ``choices[]``: message
+    items hold ``content[].text`` parts and ``function_call`` items hold
+    ``arguments``. Both are model output and must pass the same scan / redact /
+    block pipeline as chat completions.
+    """
+    segments: list[tuple[str, str, Callable[[str], None]]] = []
+    output = data.get("output")
+    if not isinstance(output, list):
+        return segments
+    for output_index, item in enumerate(output):
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        content = item.get("content")
+        if isinstance(content, str) and content:
+            segments.append(
+                (
+                    f"output[{output_index}].content",
+                    content,
+                    lambda value, target=item: target.__setitem__("content", value),
+                )
+            )
+        elif isinstance(content, list):
+            for content_index, part in enumerate(content):
+                if not isinstance(part, dict):
+                    continue
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    segments.append(
+                        (
+                            f"output[{output_index}].content[{content_index}].text",
+                            text,
+                            lambda value, target=part: target.__setitem__("text", value),
+                        )
+                    )
+        if item_type == "function_call" or "arguments" in item:
+            arguments = item.get("arguments")
+            if isinstance(arguments, str) and arguments:
+                segments.append(
+                    (
+                        f"output[{output_index}].arguments",
+                        arguments,
+                        lambda value, target=item: target.__setitem__("arguments", value),
+                    )
+                )
+    return segments
+
+
+def _iter_string_leaves(
+    value: Any, path: str
+) -> list[tuple[str, str, Callable[[str], None]]]:
+    """String leaves inside a nested tool-input structure, with write-backs."""
+    leaves: list[tuple[str, str, Callable[[str], None]]] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            if isinstance(item, str):
+                if item:
+                    leaves.append(
+                        (
+                            child_path,
+                            item,
+                            lambda new, target=value, name=key: target.__setitem__(name, new),
+                        )
+                    )
+            elif isinstance(item, (dict, list)):
+                leaves.extend(_iter_string_leaves(item, child_path))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            child_path = f"{path}[{index}]" if path else f"[{index}]"
+            if isinstance(item, str):
+                if item:
+                    leaves.append(
+                        (
+                            child_path,
+                            item,
+                            lambda new, target=value, position=index: target.__setitem__(
+                                position, new
+                            ),
+                        )
+                    )
+            elif isinstance(item, (dict, list)):
+                leaves.extend(_iter_string_leaves(item, child_path))
+    return leaves
+
+
+def _iter_anthropic_segments(
+    data: dict[str, Any],
+) -> list[tuple[str, str, Callable[[str], None]]]:
+    """Model-output text segments inside an Anthropic Messages object.
+
+    Text blocks hold ``text``; ``tool_use`` blocks hold an ``input`` object
+    whose string leaves are the arguments the model wants executed. Secret
+    values in those leaves must be redacted/blocked like any other output.
+    """
+    segments: list[tuple[str, str, Callable[[str], None]]] = []
+    content = data.get("content")
+    if not isinstance(content, list):
+        return segments
+    for index, block in enumerate(content):
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type in (None, "text"):
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                segments.append(
+                    (
+                        f"content[{index}].text",
+                        text,
+                        lambda value, target=block: target.__setitem__("text", value),
+                    )
+                )
+        elif block_type == "tool_use":
+            tool_input = block.get("input")
+            if isinstance(tool_input, str) and tool_input:
+                segments.append(
+                    (
+                        f"content[{index}].input",
+                        tool_input,
+                        lambda value, target=block: target.__setitem__("input", value),
+                    )
+                )
+            elif isinstance(tool_input, (dict, list)):
+                segments.extend(
+                    _iter_string_leaves(tool_input, f"content[{index}].input")
+                )
+    return segments
+
+
 def apply_response_dlp(
     data: dict[str, Any],
     *,
@@ -445,7 +587,12 @@ def apply_response_dlp(
     details: dict[str, Any] | None = None,
     org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Scan/redact/block a non-streaming chat completion payload in place."""
+    """Scan/redact/block a non-streaming completion payload in place.
+
+    Handles every wire format the gateway proxies: chat completions
+    (``choices[].message``), OpenAI Responses (``output[]``) and Anthropic
+    Messages (``content[]``).
+    """
     mode = response_dlp_mode()
     if mode == "off":
         return data
@@ -456,58 +603,61 @@ def apply_response_dlp(
     matched_scopes: list[str] = []
     first_excerpt = ""
 
+    segments: list[tuple[str, str, Callable[[str], None]]] = []
     for choice in data.get("choices") or []:
         message = choice.get("message") if isinstance(choice, dict) else None
-        if not isinstance(message, dict):
+        if isinstance(message, dict):
+            segments.extend(_iter_message_segments(message))
+    segments.extend(_iter_responses_segments(data))
+    segments.extend(_iter_anthropic_segments(data))
+
+    for scope, text, write_back in segments:
+        outcome = scan_text(text, rules)
+        if not outcome.matches:
             continue
 
-        for scope, text, write_back in _iter_message_segments(message):
-            outcome = scan_text(text, rules)
-            if not outcome.matches:
-                continue
+        if not first_excerpt:
+            first_excerpt = text[:500]
+        if scope not in matched_scopes:
+            matched_scopes.append(scope)
 
-            if not first_excerpt:
-                first_excerpt = text[:500]
-            if scope not in matched_scopes:
-                matched_scopes.append(scope)
+        block_forced = mode == "block" or outcome.should_block
+        if block_forced:
+            _log_dlp_event(
+                request_id=request_id,
+                action_taken="Blocked",
+                outcome=outcome,
+                excerpt=text[:500],
+                details={**(details or {}), "dlp_scope": scope},
+                org_id=org_id,
+            )
+            from fastapi import HTTPException
 
-            block_forced = mode == "block" or outcome.should_block
-            if block_forced:
-                _log_dlp_event(
-                    request_id=request_id,
-                    action_taken="Blocked",
-                    outcome=outcome,
-                    excerpt=text[:500],
-                    details={**(details or {}), "dlp_scope": scope},
-                    org_id=org_id,
-                )
-                from fastapi import HTTPException
+            decision = blocked_decision(outcome)
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "shadow_agent_intercepted",
+                    "request_id": request_id,
+                    "layer": _DLP_LAYER,
+                    "reason": decision.reason,
+                    "risk_score": decision.risk_score,
+                    "matched_rules": decision.matched_rules,
+                    "category": decision.category,
+                    "categories": decision.categories,
+                    "evidence": decision.evidence,
+                    "recommended_action": decision.recommended_action,
+                    "dlp_scope": scope,
+                },
+            )
 
-                decision = blocked_decision(outcome)
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": "shadow_agent_intercepted",
-                        "request_id": request_id,
-                        "layer": _DLP_LAYER,
-                        "reason": decision.reason,
-                        "risk_score": decision.risk_score,
-                        "matched_rules": decision.matched_rules,
-                        "category": decision.category,
-                        "categories": decision.categories,
-                        "evidence": decision.evidence,
-                        "recommended_action": decision.recommended_action,
-                        "dlp_scope": scope,
-                    },
-                )
+        if mode == "redact" and outcome.has_redactions:
+            redacted = _redact_content(text, rules, outcome)
+            if redacted != text:
+                write_back(redacted)
+                modified = True
 
-            if mode == "redact" and outcome.has_redactions:
-                redacted = _redact_content(text, rules, outcome)
-                if redacted != text:
-                    write_back(redacted)
-                    modified = True
-
-            outcome_total.matches.extend(outcome.matches)
+        outcome_total.matches.extend(outcome.matches)
 
     if outcome_total.matches:
         if mode == "redact" and modified:
@@ -689,7 +839,7 @@ class StreamingDlpScanner:
             self.buffer = ""
             if not self.suppression_emitted:
                 self.suppression_emitted = True
-                return f"[REDACTED:private_key]"
+                return "[REDACTED:private_key]"
             return ""
         rest = self.buffer[end.end() :]
         self.suppressed = False

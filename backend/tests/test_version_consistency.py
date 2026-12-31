@@ -4,8 +4,8 @@
 （``backend`` 0.2.1 / ``sdk`` 0.1.0 / ``frontend`` 0.1.0），
 既没有 tag 也没有 CHANGELOG，出问题无法定位"哪个版本引入的"。
 
-这个测试把"四处同步 + CHANGELOG 有条目"固化成 CI 护栏：
-任何人只改一处而忘了其余，CI 立刻变红 —— 这是当初能埋下漂移的根因。
+这个测试把"多处同步（含 TypeScript SDK 与锁文件根条目）+ CHANGELOG 有条目"
+固化成 CI 护栏：任何人只改一处而忘了其余，CI 立刻变红 —— 这是当初能埋下漂移的根因。
 
 ⚠️ 这是**跨包**的一致性检查，路径依赖仓库布局；
 从 ``backend/`` 作为工作目录运行（CI 与 pytest.ini 均如此）时按 ``__file__`` 定位仓库根。
@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_MAIN = REPO_ROOT / "backend" / "main.py"
 SDK_PYPROJECT = REPO_ROOT / "sdk" / "python" / "pyproject.toml"
 SDK_INIT = REPO_ROOT / "sdk" / "python" / "shadowagent" / "__init__.py"
+SDK_TS_PACKAGE = REPO_ROOT / "sdk" / "typescript" / "package.json"
 FRONTEND_PACKAGE = REPO_ROOT / "frontend" / "package.json"
 FRONTEND_LOCK = REPO_ROOT / "frontend" / "package-lock.json"
 CHANGELOG = REPO_ROOT / "CHANGELOG.md"
@@ -39,7 +40,7 @@ def backend_version() -> str:
     match = re.search(r"FastAPI\((.*?)\)", _read(BACKEND_MAIN), re.S)
     assert match, f"未在 {BACKEND_MAIN} 找到 FastAPI(...) 构造调用"
     version_match = re.search(r'version\s*=\s*"([^"]+)"', match.group(1))
-    assert version_match, f"未在 FastAPI(...) 中找到 version=..."
+    assert version_match, "未在 FastAPI(...) 中找到 version=..."
     return version_match.group(1)
 
 
@@ -51,6 +52,10 @@ def sdk_init_version() -> str:
     match = re.search(r'__version__\s*=\s*"([^"]+)"', _read(SDK_INIT))
     assert match, f"未在 {SDK_INIT} 找到 __version__"
     return match.group(1)
+
+
+def sdk_ts_version() -> str:
+    return json.loads(_read(SDK_TS_PACKAGE))["version"]
 
 
 def frontend_version() -> str:
@@ -67,13 +72,21 @@ def frontend_lock_version() -> str:
     return lock["version"]
 
 
+def frontend_lock_root_package_version() -> str:
+    """``package-lock.json`` 的 ``packages[""].version``（与顶层 version 同源）。"""
+    lock = json.loads(_read(FRONTEND_LOCK))
+    return lock["packages"][""]["version"]
+
+
 def _all_versions() -> dict[str, str]:
     return {
         "backend/main.py (FastAPI version=)": backend_version(),
         "sdk/python/pyproject.toml (project.version)": sdk_pyproject_version(),
         "sdk/python/shadowagent/__init__.py (__version__)": sdk_init_version(),
+        "sdk/typescript/package.json (version)": sdk_ts_version(),
         "frontend/package.json (version)": frontend_version(),
         "frontend/package-lock.json (version)": frontend_lock_version(),
+        'frontend/package-lock.json (packages[""].version)': frontend_lock_root_package_version(),
     }
 
 
@@ -83,6 +96,7 @@ def _all_versions() -> dict[str, str]:
         BACKEND_MAIN,
         SDK_PYPROJECT,
         SDK_INIT,
+        SDK_TS_PACKAGE,
         FRONTEND_PACKAGE,
         FRONTEND_LOCK,
         CHANGELOG,
@@ -96,6 +110,9 @@ def test_lockfile_root_version_matches_package_json() -> None:
     assert frontend_lock_version() == frontend_version(), (
         "frontend/package-lock.json 顶层 version 与 package.json 不一致 —— "
         "npm ci 会因此拒绝安装（npm 不会自动回写锁文件版本）"
+    )
+    assert frontend_lock_root_package_version() == frontend_version(), (
+        'frontend/package-lock.json 的 packages[""].version 与 package.json 不一致'
     )
 
 

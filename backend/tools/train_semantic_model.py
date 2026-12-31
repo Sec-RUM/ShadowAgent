@@ -32,8 +32,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.semantic import (  # noqa: E402
-    CJK_NGRAM_SIZES,
     CHAR_NGRAM_SIZES,
+    CJK_NGRAM_SIZES,
     COVERAGE_TRUST_FLOOR,
     FEATURE_BUCKETS,
     MAX_CJK_RUN_CHARS,

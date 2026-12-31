@@ -61,12 +61,29 @@ print(response.choices[0].message.content)
 
 LangChain / LlamaIndex 等所有支持自定义 `base_url` 的框架同理。
 
+使用 OpenAI Responses API 的客户端把 `base_url` 设为 `http://127.0.0.1:8000/api/v1`、调用 `client.responses.create(...)` 即可；流式与 `function_call` 同样经过注入检测、工具策略与响应 DLP。
+
+Anthropic SDK 用户把 `base_url` 设为 `http://127.0.0.1:8000/api`（SDK 会请求 `/api/v1/messages`），`api_key` 填托管 Key 即可：
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://127.0.0.1:8000/api", api_key="sak_xxx.yyy")
+message = client.messages.create(
+    model="shadow-agent-simulated",
+    max_tokens=256,
+    messages=[{"role": "user", "content": "帮我总结这份文档"}],
+)
+print(message.content[0].text)
+```
+
 ### B. Shadow Agent Python SDK
 
 SDK 额外提供**拦截决策的一等公民处理**（403 时抛出携带完整安全决策的异常）：
 
 ```bash
-pip install ./sdk/python
+pip install shadowagent
+# 或从本仓库源码安装：pip install ./sdk/python
 ```
 
 ```python
@@ -83,7 +100,23 @@ except ShadowAgentBlockedError as error:
 
 更多示例见 [sdk/python/examples/quickstart.py](../sdk/python/examples/quickstart.py)。
 
-### C. 裸 HTTP
+### C. Shadow Agent TypeScript / Node SDK
+
+```bash
+npm install shadowagent
+```
+
+```ts
+import { ShadowAgentClient } from "shadowagent";
+
+const client = new ShadowAgentClient({ baseUrl: "http://127.0.0.1:8000", apiKey: "sak_xxx.yyy" });
+const reply = await client.chat([{ role: "user", content: "帮我总结这份文档" }]);
+console.log(reply.choices[0].message.content);
+```
+
+零运行时依赖，ESM 与 CommonJS 均可用；完整类型与错误模型见 [sdk/typescript/README.md](../sdk/typescript/README.md)。
+
+### D. 裸 HTTP
 
 ```python
 import httpx
@@ -125,6 +158,23 @@ import hmac, hashlib
 expected = "sha256=" + hmac.new(secret.encode(), request_body, hashlib.sha256).hexdigest()
 hmac.compare_digest(expected, request.headers["X-ShadowAgent-Signature"])
 ```
+
+## 第 5 步（可选）：看用量、设预算
+
+打开控制台 →「成本治理」：
+
+- **用量与成本**：按时间窗口查看模型 / 密钥 / 组织的 token 与预估成本，未定价模型会提示"金额未知"（不按 0 计费），可一键导出 CSV。
+- **预算与配额**：按组织 / API Key / 模型设置每日或每月 token / 金额上限；达到软阈值发告警（`AlertEvent` + Webhook `budget_threshold`），达到硬阈值后模型请求返回 `402`（`dimension=budget`，与限流 `429` 区分）。
+
+也可用管理凭证直接调用 API：
+
+```bash
+curl -X POST http://localhost:8000/api/v1/budgets \
+  -H "X-API-Key: $SHADOW_AGENT_ADMIN_API_KEY" -H "Content-Type: application/json" \
+  -d '{"name":"每日安全上限","model":"gpt-4o","period":"day","token_limit":500000,"cost_limit_usd":10,"soft_threshold_percent":80}'
+```
+
+模型单价通过 `SHADOW_AGENT_MODEL_PRICING`（USD / 百万 token）配置；未配置单价的模型只受 token 上限约束。
 
 ## 下一步
 

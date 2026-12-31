@@ -1,3 +1,5 @@
 # Development/test dependencies. Install on top of requirements.txt.
 -r requirements.txt
 pytest==9.1.1
+ruff==0.17.8
+mypy==2.5.0

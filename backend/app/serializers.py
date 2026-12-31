@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.approvals import APPROVAL_TTL
+from app.controls import Principal
 from app.schemas import (
     AlertEventResponse,
     ApprovalRequestResponse,
@@ -26,7 +27,6 @@ from models import (
     SecurityPolicy,
     ToolPolicy,
 )
-from security_controls import Principal
 
 
 def _serialize_policy(policy: SecurityPolicy, principal: Principal) -> dict[str, Any]:

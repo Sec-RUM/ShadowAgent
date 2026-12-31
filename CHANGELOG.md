@@ -9,20 +9,36 @@
 >
 > `0.3.0` 是本项目**第一个打 tag 的版本**（此前 26 个提交没有 tag，完整历史见 `git log`）；
 > `0.4.0` 是第二个，收口了「依赖公告清零 + 上游韧性」两条改动。
-> 版本号已统一为**单一来源的四处同步**（`backend/main.py`、`sdk/python/pyproject.toml`、
-> `sdk/python/shadowagent/__init__.py`、`frontend/package.json`），加上
-> `frontend/package-lock.json` 的**顶层 version** 共**五处** ——
+> 版本号已统一为**单一来源的七处同步**（`backend/main.py`、`sdk/python/pyproject.toml`、
+> `sdk/python/shadowagent/__init__.py`、`sdk/typescript/package.json`、`frontend/package.json`，以及
+> `frontend/package-lock.json` 的**顶层 version** 与 `packages[""].version`）——
 > npm 不会回写锁文件版本，失配会让 `npm ci` 直接拒绝安装。
 > ⚠️ 锁文件里**同名依赖**的 `version` 字段（例如 `yocto-queue` 也是 `0.1.0`）**不能动**，
 > 用 `"name": "frontend"` 锚点定位顶层那一处。
-> 五处是否一致由 `backend/tests/test_version_consistency.py` 在 CI 中守护 —— 任一漂移即测试失败。
+> 七处是否一致由 `backend/tests/test_version_consistency.py` 与 `backend/tools/release_notes.py`
+> 双重守护 —— 任一漂移即测试失败。
 >
-> **发版步骤**：改五处版本号 → 把 `## [Unreleased]` 段改名为 `## [x.y.z] - YYYY-MM-DD` 并补一个空的
-> `[Unreleased]`（测试要求它始终存在）→ `cd backend && python -m pytest tests/test_version_consistency.py`
-> → 提交 → `git tag -a vX.Y.Z -m "..."` → 推送提交与 tag。
+> **发版步骤**：改七处版本号 → 把 `## [Unreleased]` 段改名为 `## [x.y.z] - YYYY-MM-DD` 并补一个空的
+> `[Unreleased]`（测试要求它始终存在）→ `cd backend && python -m pytest tests/test_version_consistency.py tests/test_release_engineering.py && python tools/release_notes.py --check --tag vX.Y.Z`
+> → 提交 → `git tag -a vX.Y.Z -m "..."` → 推送提交与 tag（触发 `.github/workflows/release.yml`）。
+> 详细步骤、受控发布配置与 Compose 升级/回滚见 `docs/releasing.md`。
 
 ## [Unreleased]
 
+- **发布工程与供应链（A5）**：版本号单一来源扩展到 TypeScript SDK 与前端锁文件根条目（共 7 处，由 `test_version_consistency.py` 与新增 `tools/release_notes.py` 双重守护）；`release_notes.py` 校验版本号/CHANGELOG 结构/tag 一致，并从对应版本段生成含安装与校验指引的 GitHub Release 说明；Python SDK 补齐 PyPI 元数据（`readme`、项目 URLs）与 `sdk/python/README.md`，新增 `tools/sdk_pack_smoke.py`（校验 wheel/sdist 元数据与文件清单，安装到隔离 venv——或 `--offline` 目标目录——后对本地替身跑同步/异步客户端 smoke）；TypeScript SDK 补齐 npm 元数据（repository/homepage/bugs/keywords/publishConfig）与 `scripts/verify-pack.mjs`（`npm pack` 文件清单检查、临时消费项目安装、ESM/CJS require、类型声明 `tsc` 校验与本地 HTTP smoke，`npm run pack:smoke`）；新增 tag 触发的 `.github/workflows/release.yml`（`validate` 版本/tag/CHANGELOG 守卫 → Python/TS SDK 构建与安装 smoke → 受保护 environment + OIDC Trusted Publishing 的 TestPyPI/PyPI 发布与 npm `NPM_TOKEN` + provenance 发布 → GHCR backend/frontend 镜像 buildx SBOM/provenance attestation、syft SPDX SBOM、cosign keyless 签名/SBOM attestation/现场校验 → 由 CHANGELOG 生成说明并附加 SDK 包与 SBOM 的 GitHub Release；手动 `workflow_dispatch` 默认 `dry-run`，tag 目标可通过仓库变量 `RELEASE_PUBLISH_TARGET` 控制）；CI 新增 `python-sdk-package` job，TypeScript SDK job 增加 `pack:smoke` 与 `npm publish --dry-run`；基础镜像全部固定多架构摘要（`python:3.12-slim`、`node:22-alpine`、`postgres:16-alpine`、`redis:7-alpine`，覆盖 Dockerfile、compose 与 CI service）；新增 `.github/release.yml` 发布说明分类模板与 `docs/releasing.md`（发版步骤、受控发布配置、cosign/SBOM 校验、`docker compose` 备份/一键升级/回滚）；`dependency-audit` 保持阻断。
+- **灰带运营控制台 + 数据飞轮 SOP（A4）**：新增 `GET /api/v1/greyband/stats`（时间窗口内 `Monitored` 灰带率 `monitored/model_responses`、占拦截事件比例、人工标注分布 `attack/benign/unsure/unlabeled`、良性误报反馈 `benign_feedback`/`false_positive_rate`、分数十档直方图、语言/层/规则分布，租户可见性与 `/candidates` 一致）；候选行补充 `note`/`labeled_at`，JSONL 导出补充 `note`；新增 Prometheus 指标 `shadow_agent_greyband_events_total{layer,language}`、`shadow_agent_greyband_labels_total{label}`、`shadow_agent_greyband_rate`、`shadow_agent_greyband_score_bucket/sum/count`，并在语义 monitor 与 DLP monitor 写入 `Monitored` 事件、人工标注时计数；控制台新增「监控 → 灰带标注」视图（时间/分数/语言/标注状态筛选、快捷标注 + 备注、已标注/未标注队列 JSONL 批量导出、跳转对应拦截日志、灰带率与分布面板）；新增语料合入门禁 `tools/corpus_gate.py` 与基线 `docs/benchmarks/semantic-baseline.json`（自动运行语言覆盖矩阵与字符 n-gram 范围消融、对比留出集精确率/召回率、探针天花板与误报台账，有回归即退出码 1 且不更新基线/基准文档，通过时刷新基线并调用 `bench_semantic.py` 重生成基准文档），配套操作清单 `docs/greyband-flywheel-sop.md`；API 与 CLI 导出由 `build_export_record` 保证字段一致并新增一致性测试。
+- **预算与配额治理（A3）**：新增 `budget_policies` 表与迁移（按组织 / API Key / 模型可选匹配，`day`/`month` 周期的 `token_limit` 与 `cost_limit_usd`，至少一项；`soft_threshold_percent` 默认 80；`last_soft_alert_period` 原子认领每周期只告警一次），`usage_records` 增加 `(org_id, created_at)` / `(api_key_id, created_at)` 复合索引；请求管线顺序固化为 认证 → 速率限流 → 预算检查 → 安全检测 → 上游，硬阈值在安全检测前返回 HTTP 402（`error=budget_exceeded`、`dimension=budget`、`limit_dimension=tokens|cost_usd`、`Retry-After`，`/api/v1/messages` 使用 Anthropic 错误信封）并写 `AuditLog`（`budget_exceeded`）；软阈值生成 `AlertEvent`（"Budget threshold reached"）并推送 Webhook `type=budget_threshold`（`alert_id=budget-soft:<id>:<period_key>` 幂等）；未定价模型 `estimated_cost=NULL` 不触发金额阈值、仍受 token 上限约束；周期聚合经短 TTL 进程内缓存（`SHADOW_AGENT_BUDGET_CACHE_SECONDS`，默认 5s，`0` 关闭）并由 `record_usage`/预算 CRUD 失效；新增 `GET/POST /api/v1/budgets`、`PATCH/DELETE /api/v1/budgets/{id}`（组织管理员强制本组织、平台共享行只读、作用域不可变、写管理审计）与 `GET /api/v1/usage/export` CSV 导出（同租户隔离、50,000 行上限、未定价成本留空）；Prometheus 新增 `shadow_agent_budget_usage_ratio`、`shadow_agent_budget_rejected_total{dimension}`、`shadow_agent_budget_soft_alerts_total`；控制台新增「用量与成本」（时间窗口、按模型/密钥/组织、未定价提示、CSV 导出）与「预算与配额」（预算配置、实时用量条、状态标签）视图；组织删除清理包含预算行；文档与 `launch-checklist` 同步更新。
+- **数据库生产化（PostgreSQL）**：新增 `SHADOW_AGENT_RUNTIME_DDL`（`auto` 默认：SQLite 自初始化，PostgreSQL 仅校验 Alembic head、不执行任何运行期 DDL；`always`/`never` 显式覆盖），启动时版本缺失/落后快速失败并提示 `alembic upgrade head`；迁移回滚路径加测试与 CI（SQLite `test_migration_roundtrip.py` 的 upgrade→check→downgrade base→upgrade→check，PostgreSQL job 同样执行）；新增 `tools/pg_backup_restore.py`（`backup`/`restore`/`verify`/`drill`，支持本机 `pg_dump`/`pg_restore` 或 `--docker-image postgres:16-alpine`，校验表集合、Alembic 版本、行数/最大 id 与组织/策略业务键）；PostgreSQL CI job 增加降级回滚与备份恢复演练；保留期清理按时间戳索引排序取批并补批量删除与索引覆盖测试；文档补充 `pg_stat_statements`/慢查询/索引运维与恢复演练清单。
+- **多 worker / 高可用（HA）改造**：新增 `app/shared_state.py` 统一 Redis 共享客户端；SSE 事件总线支持 Redis Pub/Sub 跨实例广播（按 origin 抑制本地回声，无 Redis 回退内存）；Webhook 告警改为可选共享 Redis 队列（`BLPOP` 独占消费 + `SET NX EX` 幂等键，跨副本至多投递一次，无 Redis 回退本地队列）；`/health` 保持纯存活探测，新增 `/ready` 就绪探针（数据库、Alembic schema head、已配置 Redis 的 `PING`）；PostgreSQL 启动引导加 `pg_advisory_lock` 使多 worker 并发导入安全；容器支持 `SHADOW_AGENT_WORKERS`，新增 `docker-compose.ha.yml`（Redis + 多 worker）；新增 `tools/ha_smoke.py` 双实例演练脚本与 CI job `backend-ha-smoke`；新增 Redis 多实例测试（SSE 跨实例、告警幂等、共享限流/登录锁定）；记录 PostgreSQL + 2 worker + Redis 的 `perf_gate` 基线。
+- **数据面限流与配额**：模型端点按托管 API Key 独立限流（`SHADOW_AGENT_KEY_RATE_LIMIT_PER_MINUTE`，回退旧值），支持按组织聚合配额（`SHADOW_AGENT_ORG_RATE_LIMIT_PER_MINUTE`，默认关闭）；拒绝返回 `429` + `Retry-After` 与 `dimension`，指标记录 `rate_limited`；控制面 IP 限流仅覆盖非数据面路径，并可选信任代理头（`SHADOW_AGENT_TRUST_PROXY_HEADERS`）。
+- **OpenAI Responses API**：新增 `POST /api/v1/responses`（流式 / 非流式、函数调用参数、DLP 扫描、安全决策与审计），请求安全管线抽到 `app/pipeline.py` 复用；新增 `tools/check_openai_compat.py` 闸门。
+- **Anthropic Messages API**：新增 `POST /api/v1/messages`（流式 / 非流式、Anthropic 错误体与 SSE 事件、DLP 扫描、安全管线复用）；新增 `app/anthropic_compat.py` 与 `tools/check_anthropic_compat.py`。
+- **Token 用量与成本**：新增 `usage_records` 表与迁移、成功模型响应自动记账（chat / responses / messages，含流式 usage 捕获）、`GET /api/v1/usage/summary`（按模型 / 密钥 / 组织聚合、租户隔离）、`SHADOW_AGENT_MODEL_PRICING` 估价与 Prometheus usage 指标；保留期清理覆盖该表。
+- **注入检测灰带闭环**：`InterceptLog(action_taken="Monitored")` 支持候选查询、人工标注（`attack|benign|unsure`）与 JSONL 导出（`/api/v1/greyband/*`、`greyband_labels` 表与迁移、`tools/export_greyband_candidates.py`），仅产出语料候选，不改动任何线上阈值或权重。
+- **TypeScript/Node SDK**：新增 `sdk/typescript/`（零运行时依赖，覆盖 chat / responses / messages / 流式 / 错误模型 / 类型定义），自带 lint、typecheck、build、test 与独立 CI job。
+- **后端模块化与仓库清理**：`security_engine.py` 拆分为 `app/security/{decision,injection,policy,behavior}`，`security_controls.py` 拆分为 `app/controls/{principal,rate_limit,auth,redaction}`；旧模块保留为 `sys.modules` 兼容垫片（保持 monkeypatch 语义）。删除遗留根目录 `test_gateway.py` / `test_integration.py`，`broken_access_control_probe.py` 移入 `tools/`，移除已入库的 `_shots/` 调试脚本并更新文档。
+- **静态门禁**：新增 `backend/pyproject.toml` 配置 ruff（E/F/W/I）与 mypy（类型化核心模块白名单），`requirements-dev.txt` 固定 `ruff==0.17.8` / `mypy==2.5.0`，CI `backend-tests` 增加 lint 与 type-check 步骤。
+- **PostgreSQL 一等支持**：新增 `requirements-postgres.txt`（`psycopg[binary]`）、`docker-compose.postgres.yml` 叠加文件（postgres:16 + healthcheck + volume + `INSTALL_POSTGRES=true` 构建参数）；`SHADOW_AGENT_DATABASE_URL` 自动把 `postgres://` / 裸 `postgresql://` 规范化为 `postgresql+psycopg://`；修复轻量迁移与租户回填中的 SQLite 专属布尔字面量（改为 `FALSE`/`TRUE`）；`conftest.py` 支持 `SHADOW_AGENT_TEST_DATABASE_URL` 在 PostgreSQL 上跑完整套件；CI 新增 `backend-tests-postgres`（`alembic upgrade head` + `alembic check` + 全量 pytest）。
 - 重做双主题控制台与移动布局，增加交互趋势、按时段追查、风险评分大屏及分步接入说明。
 - 增加按组织隔离的策略名称约束与事件汇总，完善工具授权、流式响应处理、请求追踪和 SDK 验证。
 - 增加本机模拟启动脚本、自定义端口和独立容器验收，前端镜像改用 Next.js standalone 输出。

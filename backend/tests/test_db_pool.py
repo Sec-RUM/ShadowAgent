@@ -93,6 +93,20 @@ def test_unusable_sizing_override_falls_back_to_default(
     assert _pool_kwargs("sqlite:///tmp/x.db")["pool_size"] == 20
 
 
+def test_postgres_urls_normalize_to_psycopg_driver() -> None:
+    """Bare postgres:// and postgresql:// map onto the shipped psycopg v3 extra."""
+    from database import _normalize_database_url
+
+    assert _normalize_database_url("postgres://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
+    assert _normalize_database_url("postgresql://u:p@h/db") == "postgresql+psycopg://u:p@h/db"
+    # An explicit driver choice is preserved.
+    assert (
+        _normalize_database_url("postgresql+psycopg2://u:p@h/db")
+        == "postgresql+psycopg2://u:p@h/db"
+    )
+    assert _normalize_database_url("sqlite:///tmp/x.db") == "sqlite:///tmp/x.db"
+
+
 def test_pool_stats_reports_the_ceiling() -> None:
     """The ceiling must be observable, otherwise saturation is invisible."""
     from database import pool_stats

@@ -5,7 +5,7 @@ import json
 from datetime import timedelta
 from typing import Any
 
-from security_controls import Principal
+from app.controls import Principal
 
 APPROVAL_TTL = timedelta(minutes=15)
 

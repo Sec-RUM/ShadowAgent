@@ -1,6 +1,7 @@
 """Align unique policy names with the existing organization-scoped API."""
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "e7c12e691843"

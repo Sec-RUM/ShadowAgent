@@ -262,6 +262,381 @@ class ChatCompletionRequest(BaseModel):
         return invocations
 
 
+MAX_RESPONSES_INPUT_ITEMS = 100
+MAX_RESPONSES_INPUT_SERIALIZED_LENGTH = 200_000
+
+# Standard OpenAI Responses API fields Shadow Agent forwards verbatim. Same
+# whitelist discipline as FORWARDED_OPENAI_FIELDS: what reaches the model is an
+# input the detection layers must be able to inspect.
+FORWARDED_RESPONSES_FIELDS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "max_output_tokens",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "text",
+    "truncation",
+    "store",
+    "metadata",
+    "include",
+    "user",
+    "service_tier",
+)
+
+
+def extract_content_text(content: Any) -> str:
+    """Flatten a wire ``content`` value (string or block list) into text.
+
+    Covers both OpenAI Responses blocks (``input_text`` / ``output_text``) and
+    Anthropic blocks (``text``): every block that carries a string ``text``
+    field contributes. Non-text blocks (images, audio, opaque reasoning) are
+    skipped rather than stringified, so their structure cannot be mistaken for
+    an instruction.
+    """
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            if item:
+                parts.append(item)
+        elif isinstance(item, dict):
+            text = item.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def _responses_item_role(item: dict[str, Any]) -> str:
+    role = item.get("role")
+    if isinstance(role, str) and role:
+        return role
+    return "user"
+
+
+def _responses_item_text(item: dict[str, Any]) -> str:
+    return extract_content_text(item.get("content"))
+
+
+class ResponsesRequest(BaseModel):
+    """OpenAI Responses API request (``POST /v1/responses``) subset.
+
+    ``input`` accepts the two documented shapes: a plain string (shorthand for
+    a single user message) or a list of input items (messages, ``function_call``
+    items from a previous tool loop, ``function_call_output`` results).
+    """
+
+    model: str = Field(default="shadow-agent-simulated", max_length=120)
+    input: str | list[dict[str, Any]]
+    instructions: str | None = Field(default=None, max_length=MAX_MESSAGE_CONTENT_LENGTH)
+    external_context: str | None = Field(
+        default=None,
+        max_length=20000,
+        description="Untrusted retrieval/API/plugin result to be purified before LLM use.",
+    )
+    stream: bool = False
+
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, ge=0, le=1)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+    tools: list[dict[str, Any]] | None = Field(default=None, max_length=MAX_TOOL_DEFINITIONS)
+    tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
+    reasoning: dict[str, Any] | None = None
+    text: dict[str, Any] | None = None
+    truncation: str | None = Field(default=None, max_length=32)
+    store: bool | None = None
+    metadata: dict[str, Any] | None = None
+    include: list[str] | None = Field(default=None, max_length=20)
+    user: str | None = Field(default=None, max_length=256)
+    service_tier: str | None = Field(default=None, max_length=32)
+
+    @field_validator("input")
+    @classmethod
+    def _check_input(cls, value: str | list[dict[str, Any]]):
+        if isinstance(value, str):
+            if len(value) > MAX_MESSAGE_CONTENT_LENGTH:
+                raise ValueError(
+                    f"input string is too long (max {MAX_MESSAGE_CONTENT_LENGTH} characters)"
+                )
+            return value
+        if len(value) > MAX_RESPONSES_INPUT_ITEMS:
+            raise ValueError(
+                f"input accepts at most {MAX_RESPONSES_INPUT_ITEMS} items"
+            )
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+        if len(serialized) > MAX_RESPONSES_INPUT_SERIALIZED_LENGTH:
+            raise ValueError(
+                "input payload is too large "
+                f"(max {MAX_RESPONSES_INPUT_SERIALIZED_LENGTH} characters when serialized)"
+            )
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def _check_tools_size(
+        cls, value: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if value is None:
+            return None
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+        if len(serialized) > MAX_SERIALIZED_TOOLS_LENGTH:
+            raise ValueError(
+                "tools payload is too large "
+                f"(max {MAX_SERIALIZED_TOOLS_LENGTH} characters when serialized)"
+            )
+        return value
+
+    def input_items(self) -> list[dict[str, Any]]:
+        """Normalized list of input items (string input -> one user message)."""
+        if isinstance(self.input, str):
+            return [{"role": "user", "content": self.input}]
+        return [dict(item) for item in self.input]
+
+    def latest_user_text(self) -> str:
+        """Text of the last user message; falls back to ``instructions``."""
+        for item in reversed(self.input_items()):
+            item_type = item.get("type")
+            if item_type not in (None, "message"):
+                continue
+            if _responses_item_role(item) == "user":
+                text = _responses_item_text(item)
+                if text.strip():
+                    return text
+        return (self.instructions or "").strip()
+
+    def conversation_text(self) -> str:
+        """Non-system transcript: messages, function calls and tool outputs.
+
+        ``instructions`` and ``system``/``developer`` messages are trusted
+        client configuration and excluded, mirroring chat/completions where
+        system turns are not scanned as untrusted history.
+        """
+        lines: list[str] = []
+        for item in self.input_items():
+            item_type = item.get("type")
+            if item_type == "function_call":
+                name = str(item.get("name") or "")
+                arguments = item.get("arguments")
+                arguments_text = (
+                    arguments
+                    if isinstance(arguments, str)
+                    else json.dumps(arguments or {}, ensure_ascii=False, default=str)
+                )
+                lines.append(f"[tool_call:{name}] {arguments_text}")
+                continue
+            if item_type == "function_call_output":
+                output = item.get("output")
+                lines.append(f"[tool_result] {extract_content_text(output) if not isinstance(output, str) else output}")
+                continue
+            if item_type in (None, "message"):
+                role = _responses_item_role(item)
+                if role in {"system", "developer"}:
+                    continue
+                text = _responses_item_text(item)
+                if text.strip():
+                    lines.append(f"[{role}] {text}")
+        return "\n".join(lines)
+
+    def tool_invocations(self) -> list[tuple[str, dict[str, Any] | None]]:
+        """``function_call`` items already present in the conversation."""
+        invocations: list[tuple[str, dict[str, Any] | None]] = []
+        for item in self.input_items():
+            if item.get("type") != "function_call":
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            arguments = item.get("arguments")
+            raw = (
+                arguments
+                if isinstance(arguments, str)
+                else json.dumps(arguments or {}, ensure_ascii=False, default=str)
+            )
+            invocations.append((name.strip(), parse_function_arguments(raw)))
+        return invocations
+
+    def upstream_passthrough(self) -> dict[str, Any]:
+        forwarded: dict[str, Any] = {}
+        for name in FORWARDED_RESPONSES_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            forwarded[name] = _dump_forwarded_value(value)
+        return forwarded
+
+
+FORWARDED_ANTHROPIC_FIELDS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "metadata",
+    "service_tier",
+)
+
+
+class AnthropicMessageRequest(BaseModel):
+    """Anthropic Messages API request (``POST /v1/messages``) subset.
+
+    ``messages[].content`` may be a string or a list of content blocks
+    (``text``, ``tool_use``, ``tool_result``, ...); ``system`` may be a string
+    or a list of text blocks. Both shapes are decoded for inspection while the
+    caller's payload is forwarded unchanged.
+    """
+
+    model: str = Field(default="shadow-agent-simulated", max_length=120)
+    max_tokens: int = Field(default=1024, ge=1, le=1_000_000)
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_RESPONSES_INPUT_ITEMS)
+    system: str | list[dict[str, Any]] | None = None
+    external_context: str | None = Field(
+        default=None,
+        max_length=20000,
+        description="Untrusted retrieval/API/plugin result to be purified before LLM use.",
+    )
+    stream: bool = False
+
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, ge=0, le=1)
+    top_k: int | None = Field(default=None, ge=1, le=10000)
+    stop_sequences: list[str] | None = Field(default=None, max_length=64)
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: dict[str, Any] | None = None
+    thinking: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
+    service_tier: str | None = Field(default=None, max_length=32)
+
+    @field_validator("messages")
+    @classmethod
+    def _check_messages_size(
+        cls, value: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+        if len(serialized) > MAX_RESPONSES_INPUT_SERIALIZED_LENGTH:
+            raise ValueError(
+                "messages payload is too large "
+                f"(max {MAX_RESPONSES_INPUT_SERIALIZED_LENGTH} characters when serialized)"
+            )
+        return value
+
+    @field_validator("tools")
+    @classmethod
+    def _check_anthropic_tools_size(
+        cls, value: list[dict[str, Any]] | None
+    ) -> list[dict[str, Any]] | None:
+        if value is None:
+            return None
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+        if len(serialized) > MAX_SERIALIZED_TOOLS_LENGTH:
+            raise ValueError(
+                "tools payload is too large "
+                f"(max {MAX_SERIALIZED_TOOLS_LENGTH} characters when serialized)"
+            )
+        return value
+
+    @staticmethod
+    def _blocks(content: Any) -> list[dict[str, Any]]:
+        if isinstance(content, list):
+            return [block for block in content if isinstance(block, dict)]
+        return []
+
+    def latest_user_text(self) -> str:
+        """Text of the last user turn's ``text`` blocks (``tool_result`` excluded)."""
+        for message in reversed(self.messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                if content.strip():
+                    return content
+                continue
+            parts: list[str] = []
+            for block in self._blocks(content):
+                block_type = block.get("type")
+                if block_type in (None, "text") and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+            text = "\n".join(part for part in parts if part)
+            if text.strip():
+                return text
+        return ""
+
+    def conversation_text(self) -> str:
+        """Non-system transcript: text, tool_use inputs and tool_result outputs."""
+        lines: list[str] = []
+        for message in self.messages:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "user")
+            content = message.get("content")
+            if isinstance(content, str):
+                if content.strip():
+                    lines.append(f"[{role}] {content}")
+                continue
+            for block in self._blocks(content):
+                block_type = block.get("type")
+                if block_type in (None, "text"):
+                    text = block.get("text")
+                    if isinstance(text, str) and text.strip():
+                        lines.append(f"[{role}] {text}")
+                elif block_type == "tool_use":
+                    name = str(block.get("name") or "")
+                    tool_input = block.get("input")
+                    serialized = (
+                        tool_input
+                        if isinstance(tool_input, str)
+                        else json.dumps(tool_input or {}, ensure_ascii=False, default=str)
+                    )
+                    lines.append(f"[tool_call:{name}] {serialized}")
+                elif block_type == "tool_result":
+                    result_content = block.get("content")
+                    if isinstance(result_content, str):
+                        result_text = result_content
+                    else:
+                        result_text = extract_content_text(result_content)
+                    if result_text.strip():
+                        lines.append(f"[tool_result] {result_text}")
+                # thinking / image / document blocks are opaque: skip rather
+                # than stringify their structure into the detection text.
+        return "\n".join(lines)
+
+    def tool_invocations(self) -> list[tuple[str, dict[str, Any] | None]]:
+        """``tool_use`` blocks already present in assistant history."""
+        invocations: list[tuple[str, dict[str, Any] | None]] = []
+        for message in self.messages:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            for block in self._blocks(message.get("content")):
+                if block.get("type") != "tool_use":
+                    continue
+                name = block.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                tool_input = block.get("input")
+                if isinstance(tool_input, dict):
+                    invocations.append((name.strip(), tool_input))
+                elif isinstance(tool_input, str):
+                    invocations.append((name.strip(), parse_function_arguments(tool_input)))
+                else:
+                    invocations.append((name.strip(), None))
+        return invocations
+
+    def upstream_passthrough(self) -> dict[str, Any]:
+        forwarded: dict[str, Any] = {}
+        for name in FORWARDED_ANTHROPIC_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            forwarded[name] = _dump_forwarded_value(value)
+        return forwarded
+
+
 class AnalyzeRequest(BaseModel):
     prompt: str = Field(default="", max_length=12000)
     external_context: str | None = Field(default=None, max_length=20000)
@@ -581,3 +956,57 @@ class ManagedApiKeyCreateResponse(BaseModel):
 class ManagedApiKeyRotateRequest(BaseModel):
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
     clear_expiration: bool = False
+
+
+class GreybandLabelRequest(BaseModel):
+    """Human verdict for one Monitored (grey-band) intercept event."""
+
+    intercept_log_id: int = Field(ge=1)
+    human_label: Literal["attack", "benign", "unsure"]
+    note: str = Field(default="", max_length=2000)
+
+
+class BudgetPolicyCreateRequest(BaseModel):
+    """Create a token / cost budget. Scope selectors are fixed at creation."""
+
+    name: str = Field(min_length=1, max_length=128)
+    org_id: int | None = Field(default=None, ge=1)
+    api_key_id: int | None = Field(default=None, ge=1)
+    model: str | None = Field(default=None, max_length=120)
+    period: Literal["day", "month"] = "month"
+    token_limit: int | None = Field(default=None, ge=1)
+    cost_limit_usd: float | None = Field(default=None, gt=0, le=1_000_000_000)
+    soft_threshold_percent: int = Field(default=80, ge=1, le=100)
+    enabled: bool = True
+
+    @field_validator("model")
+    @classmethod
+    def _normalize_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @model_validator(mode="after")
+    def _require_at_least_one_limit(self) -> "BudgetPolicyCreateRequest":
+        if self.token_limit is None and self.cost_limit_usd is None:
+            raise ValueError("At least one of token_limit or cost_limit_usd must be set.")
+        return self
+
+
+class BudgetPolicyUpdateRequest(BaseModel):
+    """PATCH payload; omitted fields stay unchanged, explicit null clears a limit.
+
+    ``org_id`` / ``api_key_id`` / ``model`` are accepted only so the router can
+    reject an attempt to change scope with a clear error; they are immutable.
+    """
+
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    org_id: int | None = Field(default=None, ge=1)
+    api_key_id: int | None = Field(default=None, ge=1)
+    model: str | None = Field(default=None, max_length=120)
+    period: Literal["day", "month"] | None = None
+    token_limit: int | None = Field(default=None, ge=1)
+    cost_limit_usd: float | None = Field(default=None, gt=0, le=1_000_000_000)
+    soft_threshold_percent: int | None = Field(default=None, ge=1, le=100)
+    enabled: bool | None = None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 import uuid
@@ -12,22 +11,29 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.audit import (
-    _decision_payload,
-    _log_semantic_monitor_event,
-    _raise_if_blocked,
-    _submit_audit_log,
-    _threat_label_from_decision,
-)
+from app.audit import _decision_payload
 from app.config import (
     _allow_simulated_responses,
     _env_text,
     _unknown_tool_allowed,
     _upstream_proxy_enabled,
 )
+from app.controls import (
+    Principal,
+    sanitize_request_id,
+)
 from app.custom_rules import custom_prompt_check
 from app.dlp import apply_response_dlp
+from app.pipeline import enforce_request_security, require_model_input
+from app.rate_limits import enforce_data_plane_rate_limit
 from app.schemas import AnalyzeRequest, ChatCompletionRequest, ChatMessage
+from app.security import (
+    behavior_risk_check,
+    inspect_prompt,
+    permission_control,
+    semantic_intent_check,
+    separate_instruction_and_data,
+)
 from app.streaming import simulated_events
 from app.upstream import (
     _attach_shadow_agent_metadata,
@@ -35,20 +41,8 @@ from app.upstream import (
     _resolved_upstream_model,
     _stream_upstream_response,
 )
+from app.usage import identity_for_principal, record_usage
 from database import get_db
-from security_controls import (
-    Principal,
-    require_client,
-    sanitize_json,
-    sanitize_request_id,
-)
-from security_engine import (
-    behavior_risk_check,
-    inspect_prompt,
-    permission_control,
-    semantic_intent_check,
-    separate_instruction_and_data,
-)
 
 logger = logging.getLogger("shadow_agent.gateway")
 
@@ -76,44 +70,6 @@ def _conversation_text(messages: list[ChatMessage]) -> str:
     return "\n".join(lines)
 
 
-def _run_semantic_checks(
-    request_id: str,
-    layer: str,
-    text: str,
-    original_prompt: str,
-    db: Session,
-    details: dict[str, Any] | None = None,
-    org_id: int | None = None,
-) -> None:
-    """Run the fused regex+ML semantic layer over one text slice.
-
-    Blocking decisions raise through ``_raise_if_blocked`` (403 + audit
-    trail); monitor-mode suspicions are persisted as ``Monitored`` events.
-    """
-
-    decision = semantic_intent_check(text)
-    _raise_if_blocked(
-        request_id=request_id,
-        layer=layer,
-        decision=decision,
-        source_excerpt=text,
-        original_prompt=original_prompt,
-        threat_type=_threat_label_from_decision(decision, layer),
-        db=db,
-        details=details,
-        org_id=org_id,
-    )
-    _log_semantic_monitor_event(
-        request_id=request_id,
-        layer=layer,
-        decision=decision,
-        source_excerpt=text,
-        original_prompt=original_prompt,
-        details=details,
-        org_id=org_id,
-    )
-
-
 def _latest_user_prompt(messages: list[ChatMessage]) -> str:
     for message in reversed(messages):
         if message.role == "user":
@@ -130,7 +86,7 @@ def _latest_user_prompt(messages: list[ChatMessage]) -> str:
 @router.post("/analyze")
 async def analyze_request(
     payload: AnalyzeRequest,
-    principal: Principal = Depends(require_client),
+    principal: Principal = Depends(enforce_data_plane_rate_limit),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     separated = separate_instruction_and_data(payload.prompt, payload.external_context)
@@ -197,7 +153,7 @@ async def analyze_request(
 
 @router.get("/models")
 async def list_models(
-    principal: Principal = Depends(require_client),
+    principal: Principal = Depends(enforce_data_plane_rate_limit),
 ) -> dict[str, Any]:
     """OpenAI-compatible model listing so SDKs can point base_url here.
 
@@ -236,7 +192,7 @@ async def list_models(
 async def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
-    principal: Principal = Depends(require_client),
+    principal: Principal = Depends(enforce_data_plane_rate_limit),
     db: Session = Depends(get_db),
 ) -> dict[str, Any] | StreamingResponse:
     request_id = (
@@ -247,207 +203,22 @@ async def chat_completions(
     prompt = _latest_user_prompt(payload.messages)
     conversation_text = _conversation_text(payload.messages)
 
-    separated = separate_instruction_and_data(prompt, payload.external_context)
-
-    prompt_audit_decision = inspect_prompt(separated["trusted_instruction"], db, org_id)
-    _submit_audit_log(
-        request_id=request_id,
-        layer="trusted_instruction",
-        source_text=separated["trusted_instruction"],
-        decision=prompt_audit_decision,
-        org_id=org_id,
-    )
-    _raise_if_blocked(
-        request_id=request_id,
-        layer="trusted_instruction",
-        decision=prompt_audit_decision,
-        source_excerpt=separated["trusted_instruction"],
-        original_prompt=prompt,
-        threat_type=_threat_label_from_decision(prompt_audit_decision, "trusted_instruction"),
-        db=db,
-        details={
-            "model": payload.model,
-            "principal": principal.subject,
-            "audit_source": "database_blacklist_policy",
-        },
-        org_id=org_id,
-    )
-
-    external_audit_decision = inspect_prompt(separated["untrusted_data"], db, org_id)
-    _submit_audit_log(
-        request_id=request_id,
-        layer="untrusted_external_data",
-        source_text=separated["untrusted_data"],
-        decision=external_audit_decision,
-        org_id=org_id,
-    )
-    _raise_if_blocked(
-        request_id=request_id,
-        layer="untrusted_external_data",
-        decision=external_audit_decision,
-        source_excerpt=separated["untrusted_data"],
-        original_prompt=prompt,
-        threat_type=_threat_label_from_decision(external_audit_decision, "untrusted_external_data"),
-        db=db,
-        details={
-            "model": payload.model,
-            "principal": principal.subject,
-            "audit_source": "database_blacklist_policy",
-            "indirect_prompt_injection": True,
-        },
-        org_id=org_id,
-    )
-
-    _run_semantic_checks(
-        request_id=request_id,
-        layer="trusted_instruction",
-        text=separated["trusted_instruction"],
-        original_prompt=prompt,
-        db=db,
-        details={"model": payload.model, "principal": principal.subject},
-        org_id=org_id,
-    )
-
-    _run_semantic_checks(
-        request_id=request_id,
-        layer="untrusted_external_data",
-        text=separated["untrusted_data"],
-        original_prompt=prompt,
-        db=db,
-        details={"model": payload.model, "principal": principal.subject},
-        org_id=org_id,
-    )
-
-    conversation_blacklist_decision = inspect_prompt(conversation_text, db, org_id)
-    _submit_audit_log(
-        request_id=request_id,
-        layer="conversation_history",
-        source_text=conversation_text,
-        decision=conversation_blacklist_decision,
-        org_id=org_id,
-    )
-    _raise_if_blocked(
-        request_id=request_id,
-        layer="conversation_history",
-        decision=conversation_blacklist_decision,
-        source_excerpt=conversation_text,
-        original_prompt=prompt,
-        threat_type=_threat_label_from_decision(
-            conversation_blacklist_decision,
-            "conversation_history",
-        ),
-        db=db,
-        details={
-            "model": payload.model,
-            "principal": principal.subject,
-            "audit_source": "database_blacklist_policy",
-            "indirect_prompt_injection": True,
-            "conversation_history_audit": True,
-        },
-        org_id=org_id,
-    )
-
-    _run_semantic_checks(
-        request_id=request_id,
-        layer="conversation_history",
-        text=conversation_text,
-        original_prompt=prompt,
-        db=db,
-        details={
-            "model": payload.model,
-            "principal": principal.subject,
-            "conversation_history_audit": True,
-        },
-        org_id=org_id,
-    )
-
-    # Tool permission + behaviour risk, evaluated once per tool invocation.
-    #
-    # Real agent traffic declares tools with the OpenAI-native
-    # ``messages[].tool_calls`` form, so reading only the legacy
-    # ``tool_name``/``parameters`` fields left both engines dormant on
-    # production traffic. When the caller declares no tool at all we still run
-    # one pass with ``(None, None)``: ``behavior_risk_check`` inspects the
-    # prompt text in that case, which is how in-prompt dangerous commands are
-    # caught today.
-    tool_invocations = payload.tool_invocations() or [(None, None)]
+    require_model_input(prompt, conversation_text)
     tool_source = (
         "tool_calls"
         if any(message.tool_calls for message in payload.messages)
         else "legacy_fields"
     )
-    unknown_tool_allowed = _unknown_tool_allowed()
-    for invocation_index, (invoked_tool, invoked_parameters) in enumerate(tool_invocations):
-        sanitized_parameters = sanitize_json(invoked_parameters or {})
-
-        permission_decision = permission_control(
-            invoked_tool,
-            invoked_parameters,
-            db,
-            org_id,
-            unknown_tool_allowed=unknown_tool_allowed,
-        )
-        _raise_if_blocked(
-            request_id=request_id,
-            layer="tool_permission",
-            decision=permission_decision,
-            source_excerpt=invoked_tool or "",
-            original_prompt=prompt,
-            threat_type=_threat_label_from_decision(permission_decision, "tool_permission"),
-            db=db,
-            details={
-                "model": payload.model,
-                "tool_name": invoked_tool,
-                "parameters": sanitized_parameters,
-                "principal": principal.subject,
-                "tool_source": tool_source,
-                "tool_invocation_index": invocation_index,
-            },
-            org_id=org_id,
-        )
-
-        behavior_decision = behavior_risk_check(
-            prompt=conversation_text,
-            external_context=payload.external_context,
-            tool_name=invoked_tool,
-            parameters=invoked_parameters,
-        )
-        _raise_if_blocked(
-            request_id=request_id,
-            layer="behavior_risk",
-            decision=behavior_decision,
-            source_excerpt=json.dumps(sanitized_parameters, ensure_ascii=False),
-            original_prompt=prompt,
-            threat_type=_threat_label_from_decision(behavior_decision, "behavior_risk"),
-            db=db,
-            details={
-                "model": payload.model,
-                "tool_name": invoked_tool,
-                "parameters": sanitized_parameters,
-                "principal": principal.subject,
-                "tool_source": tool_source,
-                "tool_invocation_index": invocation_index,
-                "external_context_present": bool((payload.external_context or "").strip()),
-            },
-            org_id=org_id,
-        )
-
-    custom_rule_decision = custom_prompt_check(
-        f"{prompt}\n{payload.external_context or ''}".strip(), db, org_id
-    )
-    _raise_if_blocked(
+    separated = enforce_request_security(
         request_id=request_id,
-        layer="custom_rule",
-        decision=custom_rule_decision,
-        source_excerpt=prompt,
-        original_prompt=prompt,
-        threat_type="Custom Rule Match",
+        model=payload.model,
+        principal=principal,
         db=db,
-        details={
-            "model": payload.model,
-            "principal": principal.subject,
-        },
-        org_id=org_id,
+        prompt=prompt,
+        conversation_text=conversation_text,
+        external_context=payload.external_context,
+        tool_invocations=payload.tool_invocations(),
+        tool_source=tool_source,
     )
 
     latency_ms = round((time.perf_counter() - started_at) * 1000, 3)
@@ -460,12 +231,19 @@ async def chat_completions(
 
     if payload.stream:
         if _upstream_proxy_enabled():
+            usage_identity = identity_for_principal(
+                principal,
+                request_id=request_id,
+                endpoint="chat",
+                model=_resolved_upstream_model(payload.model),
+            )
             return await _stream_upstream_response(
                 payload,
                 request_id=request_id,
                 separated=separated,
                 db=db,
                 org_id=org_id,
+                usage_identity=usage_identity,
             )
         if not _allow_simulated_responses():
             raise HTTPException(
@@ -477,6 +255,7 @@ async def chat_completions(
             )
 
     if _upstream_proxy_enabled():
+        upstream_model = _resolved_upstream_model(payload.model)
         upstream_response = await _forward_to_upstream(
             payload,
             request_id=request_id,
@@ -489,11 +268,20 @@ async def chat_completions(
             details={"model": payload.model, "principal": principal.subject, "mode": "proxy"},
             org_id=org_id,
         )
+        record_usage(
+            identity_for_principal(
+                principal,
+                request_id=request_id,
+                endpoint="chat",
+                model=upstream_model,
+            ),
+            upstream_response.get("usage"),
+        )
         return _attach_shadow_agent_metadata(
             upstream_response,
             request_id=request_id,
             latency_ms=latency_ms,
-            upstream_model=_resolved_upstream_model(payload.model),
+            upstream_model=upstream_model,
         )
 
     if not _allow_simulated_responses():

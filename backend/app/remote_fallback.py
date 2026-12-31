@@ -60,7 +60,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-from security_controls import redact_text
+from app.controls import redact_text
 
 __all__ = [
     "REMOTE_MODES",

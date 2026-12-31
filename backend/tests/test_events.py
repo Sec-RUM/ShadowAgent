@@ -11,8 +11,8 @@ from app.events import (
     bind_main_loop,
     event_history,
     publish_event,
-    subscriber_count,
     subscribe,
+    subscriber_count,
     unsubscribe,
 )
 from app.routers.monitoring import _sse_event_stream

@@ -1,7 +1,7 @@
 """Restore a SQLite backup taken while a writer has pending WAL pages."""
 
-from contextlib import closing
 import sqlite3
+from contextlib import closing
 
 import pytest
 

@@ -1,6 +1,7 @@
 """Add one-time execution bindings to tool approvals."""
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "c5e1389ba741"

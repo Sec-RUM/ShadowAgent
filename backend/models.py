@@ -362,6 +362,119 @@ class ConsoleUser(Base):
     )
 
 
+class UsageRecord(Base):
+    """One completed model response's token usage, for accounting and cost.
+
+    Only identifiers are stored — ``key_prefix`` / ``api_key_id`` never the
+    secret key, and never the prompt or completion text. ``estimated_cost`` is
+    ``NULL`` when the model has no configured price; that is deliberately
+    distinct from ``0`` (an unpriced model is unknown, not free).
+    """
+
+    __tablename__ = "usage_records"
+    __table_args__ = (
+        # Period aggregates for budget checks filter by org or API key plus a
+        # created_at window; single-column indexes would scan the whole tenant.
+        Index("ix_usage_records_org_created_at", "org_id", "created_at"),
+        Index("ix_usage_records_key_created_at", "api_key_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    org_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
+    request_id: Mapped[str] = mapped_column(String(96), default="", nullable=False, index=True)
+    api_key_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    key_prefix: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(32), default="chat", nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(120), default="", nullable=False, index=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    estimated_cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+
+
+class BudgetPolicy(Base):
+    """Token / cost budget for traffic matched by org, API key and/or model.
+
+    Scope selectors are nullable and form a match rule: ``NULL`` matches
+    anything, a concrete value matches only that organization, managed API key
+    or model. At least one of ``token_limit`` / ``cost_limit_usd`` is set by the
+    router. Reaching a hard limit rejects model requests (HTTP 402);
+    ``soft_threshold_percent`` emits a single alert per period, claimed through
+    ``last_soft_alert_period`` so concurrent replicas alert at most once.
+    """
+
+    __tablename__ = "budget_policies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    org_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    api_key_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    period: Mapped[str] = mapped_column(String(16), default="month", nullable=False)
+    token_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_limit_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    soft_threshold_percent: Mapped[int] = mapped_column(Integer, default=80, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    last_soft_alert_period: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utc_now,
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+
+class GreybandLabel(Base):
+    """Human verdict for one Monitored (grey-band) intercept event.
+
+    Closes the loop between production traffic and the semantic corpus: a
+    ``Monitored`` decision is allowed but recorded; an admin labels it
+    ``attack`` / ``benign`` / ``unsure`` (one label per event), and the export
+    endpoint / CLI turns labeled rows into JSONL candidates for review before
+    they are merged into ``app/semantic_corpus.py``. Thresholds and model
+    weights are never changed by this workflow.
+    """
+
+    __tablename__ = "greyband_labels"
+    __table_args__ = (Index("uq_greyband_label_event", "intercept_log_id", unique=True),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    org_id: Mapped[int] = mapped_column(Integer, nullable=True, index=True)
+    intercept_log_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    request_id: Mapped[str] = mapped_column(String(96), default="", nullable=False, index=True)
+    score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    language: Mapped[str] = mapped_column(String(16), default="", nullable=False)
+    text_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    human_label: Mapped[str] = mapped_column(
+        String(16), default="unsure", nullable=False, index=True
+    )
+    labeled_by: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+
 class ManagedApiKey(Base):
     __tablename__ = "managed_api_keys"
 

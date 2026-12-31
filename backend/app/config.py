@@ -74,6 +74,34 @@ def _upstream_proxy_enabled() -> bool:
     return bool(_upstream_chat_completions_url())
 
 
+def _upstream_url_for(endpoint: str, explicit_env: str) -> str:
+    """Derive a sibling endpoint URL from the configured upstream base."""
+    explicit_url = _env_text(explicit_env)
+    if explicit_url:
+        return explicit_url
+
+    base_url = _env_text("SHADOW_AGENT_UPSTREAM_BASE_URL")
+    if not base_url:
+        return ""
+
+    normalized = base_url.rstrip("/")
+    if normalized.endswith(f"/{endpoint}"):
+        return normalized
+    if normalized.endswith("/v1"):
+        return f"{normalized}/{endpoint}"
+    return f"{normalized}/v1/{endpoint}"
+
+
+def _upstream_responses_url() -> str:
+    """Upstream URL for the OpenAI Responses API (``/v1/responses``)."""
+    return _upstream_url_for("responses", "SHADOW_AGENT_UPSTREAM_RESPONSES_URL")
+
+
+def _upstream_messages_url() -> str:
+    """Upstream URL for the Anthropic Messages API (``/v1/messages``)."""
+    return _upstream_url_for("messages", "SHADOW_AGENT_UPSTREAM_MESSAGES_URL")
+
+
 def _allow_simulated_responses() -> bool:
     raw_value = _env_text("SHADOW_AGENT_ALLOW_SIMULATED_RESPONSES").lower()
     if not raw_value:
@@ -133,6 +161,50 @@ def _env_bool(name: str, default: bool) -> bool:
     if not raw_value:
         return default
     return raw_value in {"1", "true", "yes", "on"}
+
+
+def _key_rate_limit_per_minute() -> int:
+    """Per-API-key request budget for data-plane endpoints.
+
+    Falls back to the historical ``SHADOW_AGENT_RATE_LIMIT_PER_MINUTE`` so a
+    deployment that already tuned that knob keeps its ceiling for model
+    traffic when the dedicated variable is unset.
+    """
+    if _env_text("SHADOW_AGENT_KEY_RATE_LIMIT_PER_MINUTE"):
+        return _env_int("SHADOW_AGENT_KEY_RATE_LIMIT_PER_MINUTE", 60, minimum=1)
+    return _env_int("SHADOW_AGENT_RATE_LIMIT_PER_MINUTE", 60, minimum=1)
+
+
+def _org_rate_limit_per_minute() -> int:
+    """Per-organization request budget for data-plane endpoints.
+
+    ``0`` (the default) disables the organization tier; only the per-key limit
+    applies. A positive value caps the aggregate traffic of every key that
+    belongs to the same organization in a rolling 60 s window.
+    """
+    return _env_int("SHADOW_AGENT_ORG_RATE_LIMIT_PER_MINUTE", 0, minimum=0)
+
+
+def _budget_cache_seconds() -> float:
+    """How long a budget period aggregate may be reused by the request path.
+
+    ``0`` disables caching (tests pin this for determinism). Multi-instance
+    deployments share an eventual-consistency window of at most this value
+    between replicas, because the cache lives in-process and is invalidated
+    locally on usage writes.
+    """
+    return _env_float("SHADOW_AGENT_BUDGET_CACHE_SECONDS", 5.0, minimum=0.0)
+
+
+def _trust_proxy_headers() -> bool:
+    """Whether ``X-Forwarded-For`` / ``X-Real-IP`` may set the client identity.
+
+    Off by default: forwarding headers are client-controlled unless a trusted
+    reverse proxy strips and appends them. Turning this on accepts the
+    *right-most* ``X-Forwarded-For`` entry (the one the nearest trusted proxy
+    appended) and falls back to ``X-Real-IP``.
+    """
+    return _env_bool("SHADOW_AGENT_TRUST_PROXY_HEADERS", False)
 
 
 def _upstream_retry_max() -> int:
@@ -273,7 +345,7 @@ def _console_bootstrap_required(db: Session) -> bool:
 
 
 def _console_bootstrap_status(db: Session) -> dict[str, Any]:
-    from app.auth_helpers import _normalize_console_role, _console_registration_role
+    from app.auth_helpers import _console_registration_role, _normalize_console_role
 
     bootstrap_required = _console_bootstrap_required(db)
     bootstrap_token = _console_bootstrap_token()

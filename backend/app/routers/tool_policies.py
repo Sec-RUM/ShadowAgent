@@ -8,7 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.audit import _record_admin_action
+from app.controls import Principal, require_admin
 from app.schemas import ToolPolicyUpsert
+from app.security import ensure_default_tool_policies
 from app.serializers import _serialize_tool_policy
 from app.tenancy import (
     can_manage_row,
@@ -18,8 +20,6 @@ from app.tenancy import (
 )
 from database import get_db
 from models import ToolPolicy
-from security_controls import Principal, require_admin
-from security_engine import ensure_default_tool_policies
 
 router = APIRouter(prefix="/api/v1/tool-policies", tags=["tool-policies"])
 

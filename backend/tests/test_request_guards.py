@@ -14,6 +14,7 @@ import json
 import logging
 
 import pytest
+from conftest import normal_payload
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
@@ -23,7 +24,6 @@ from app.request_guards import (
     BodySizeLimitMiddleware,
     max_body_bytes,
 )
-from conftest import normal_payload
 
 _SMALL_LIMIT = "256"
 

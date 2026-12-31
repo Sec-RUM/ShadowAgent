@@ -178,10 +178,10 @@
    任何视口断点都必然猜错其中一种。用**显式 `dense` prop** 由调用方声明版面。
 4. **改完源码必须清 `.next/dev` 重启 dev server**：webpack 的 Tailwind 产物**不随 HMR 更新**，
    否则探针与截图读到的都是陈旧 CSS。删/改类名后要清 `.next` 全量重建。
-5. **本机无 playwright/puppeteer**，视觉验证靠自建 Chrome headless + CDP 截图
-   （`_shots/cdp_shot.py` 单张 / `_shots/shoot_all.py` 批量双主题）；
-   另有 `_shots/audit_frontend.py`（违规写法审计）、`_shots/tokenize_remaining.py`（token 化）。
-   ⚠️ 临时管理令牌写在 `_shots/_token.txt`，已在 `.gitignore` 排除 —— **不要提交**。
+5. **本机无 playwright/puppeteer**，视觉验证靠自建 Chrome headless + CDP 截图。
+   早期的 `_shots/` 调试脚本（单张/批量截图、违规写法审计、token 化）已从仓库移除，
+   仅保留本文件作为经验记录；如再需要截图，请按需重建本地脚本并保持 `_shots/` 不入库
+   （`.gitignore` 已排除该目录下的临时产物与令牌文件）。
 6. **`PanelGlow` 装饰密度**：43 处 → 8 处（只留页面级刊头）。一条青色高光线重复
    43 次就从「克制点缀」退化成「模式化装饰」。新增面板时先想想是否真需要。
 7. **`--text-lg` 无精确对应 token**：`text-lg`(18px) → `--text-subhead`(17px) 差 1px。

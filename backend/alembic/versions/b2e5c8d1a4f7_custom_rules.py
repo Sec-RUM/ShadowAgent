@@ -8,8 +8,9 @@ User-defined detection rules (regex/keyword) evaluated on the prompt side,
 the response side (DLP), or both.
 """
 
-from alembic import op
 import sqlalchemy as sa
+
+from alembic import op
 
 revision = "b2e5c8d1a4f7"
 down_revision = "8f95773ab0c6"

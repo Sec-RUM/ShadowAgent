@@ -23,7 +23,7 @@ import pytest
 
 import security_engine
 from app.semantic_corpus import BENIGN_CALIBRATION_PROBES, CORPUS, KNOWN_FALSE_POSITIVES
-from app.weak_tier_probes import LISTED_VERB_GAP, INTERROGATIVE, residue_probes
+from app.weak_tier_probes import INTERROGATIVE, LISTED_VERB_GAP, residue_probes
 from security_engine import regex_injection_check
 
 # (label, extension regex, benign counterexample). Measured 2026-09-20 against

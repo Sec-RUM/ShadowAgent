@@ -1,11 +1,11 @@
 """Copy a live SQLite database to a new, integrity-checked snapshot."""
 
 import argparse
-from contextlib import closing
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
+from contextlib import closing
+from pathlib import Path
 
 
 def snapshot(source: Path, target: Path) -> None:

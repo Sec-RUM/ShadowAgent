@@ -253,6 +253,7 @@ def test_blocked_request_stores_redacted_prompt(
 
 def test_gateway_warning_redacts_the_same_excerpt_as_storage(log_mode, caplog) -> None:
     from fastapi import HTTPException
+
     from app.audit import _raise_if_blocked
     from database import SessionLocal
     from security_engine import AuditDecision

@@ -10,13 +10,14 @@ from sqlalchemy.orm import Session
 from app.approvals import APPROVAL_TTL, canonical_parameters, execution_binding
 from app.audit import _record_admin_action
 from app.config import _unknown_tool_allowed
+from app.controls import Principal, _api_key_pepper
 from app.dlp import redact_for_log
+from app.rate_limits import enforce_data_plane_rate_limit
 from app.schemas import ToolAuthorizationRequest
+from app.security import behavior_risk_check, permission_control
 from app.utils import utc_now
 from database import get_db
 from models import ApprovalRequest
-from security_controls import Principal, _api_key_pepper, require_client
-from security_engine import behavior_risk_check, permission_control
 
 router = APIRouter(prefix="/api/v1/tools", tags=["tool execution"])
 
@@ -25,7 +26,7 @@ router = APIRouter(prefix="/api/v1/tools", tags=["tool execution"])
 def authorize_tool(
     payload: ToolAuthorizationRequest,
     response: Response,
-    principal: Principal = Depends(require_client),
+    principal: Principal = Depends(enforce_data_plane_rate_limit),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if principal.auth_method != "managed_api_key" or principal.role not in {"client", "gateway"}:

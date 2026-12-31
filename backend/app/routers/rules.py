@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.audit import _record_admin_action
+from app.controls import Principal, require_admin
 from app.custom_rules import (
     MAX_CUSTOM_RULES,
     _compiled_rule,
@@ -25,7 +26,6 @@ from app.tenancy import (
 )
 from database import get_db
 from models import CustomRule
-from security_controls import Principal, require_admin
 
 router = APIRouter(prefix="/api/v1/rules", tags=["custom-rules"])
 

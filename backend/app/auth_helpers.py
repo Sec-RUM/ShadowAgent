@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.config import ALLOWED_PLATFORM_ROLES, _env_text
+from app.controls import Principal, create_jwt, hash_password
 from app.schemas import AuthSessionResponse, AuthUserResponse
 from app.utils import _utc_timestamp
 from models import ConsoleUser
-from security_controls import Principal, create_jwt, hash_password
 
 # Pre-computed hash used to equalize login timing when the account does not
 # exist, preventing account enumeration through response-time differences.

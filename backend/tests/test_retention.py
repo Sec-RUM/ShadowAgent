@@ -144,3 +144,61 @@ def test_cleanup_interval_config_validation(monkeypatch) -> None:
 
     monkeypatch.setenv("SHADOW_AGENT_RETENTION_CLEANUP_INTERVAL_SECONDS", "not-a-number")
     assert cleanup_interval_seconds() == 3600  # invalid falls back to default
+
+
+def test_retention_purges_expired_rows_across_multiple_batches(monkeypatch) -> None:
+    """Bounded batch deletion must loop until all expired rows are gone."""
+    from app import retention
+
+    marker = f"batch-{uuid.uuid4().hex[:8]}"
+    old_timestamp = utc_now() - timedelta(days=120)
+    db = SessionLocal()
+    try:
+        for index in range(5):
+            db.add(
+                InterceptLog(
+                    request_id=f"{marker}-{index}",
+                    timestamp=old_timestamp,
+                    threat_type="Prompt Injection",
+                    action_taken="Blocked",
+                    original_prompt=f"retention batch test {index}",
+                    details="{}",
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setattr(retention, "_BATCH_SIZE", 2)
+    monkeypatch.setenv("SHADOW_AGENT_LOG_RETENTION_DAYS", "30")
+    monkeypatch.delenv("SHADOW_AGENT_INTERCEPT_LOG_RETENTION_DAYS", raising=False)
+
+    purged = retention.run_retention_cleanup()
+
+    assert purged.get("intercept_logs", 0) >= 5
+    db = SessionLocal()
+    try:
+        remaining = (
+            db.query(InterceptLog)
+            .filter(InterceptLog.request_id.like(f"{marker}-%"))
+            .count()
+        )
+    finally:
+        db.close()
+    assert remaining == 0
+
+
+def test_retention_timestamp_columns_are_indexed() -> None:
+    """Retention scan relies on an index on every timestamp column it filters."""
+    from app.retention import _RETENTION_TABLES
+
+    for table_label, model, timestamp_column, _override_env, _default_days in _RETENTION_TABLES:
+        indexed_columns = {
+            column.name
+            for index in model.__table__.indexes
+            for column in index.columns
+        }
+        assert timestamp_column.key in indexed_columns, (
+            f"{table_label}.{timestamp_column.key} is missing an index; "
+            "retention batch scans would degrade to a full table scan"
+        )

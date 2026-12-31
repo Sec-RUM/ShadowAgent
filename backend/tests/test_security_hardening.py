@@ -200,7 +200,6 @@ def test_logs_endpoint_survives_corrupt_details(
     client: TestClient, admin_headers: dict
 ):
     """P0: a corrupt details JSON row must not break the logs endpoint."""
-    import json as jsonlib
 
     from database import SessionLocal
     from models import InterceptLog

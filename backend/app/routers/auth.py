@@ -13,7 +13,6 @@ from app.auth_helpers import (
     _DUMMY_PASSWORD_HASH,
     _auth_session_payload,
     _console_registration_role,
-    _normalize_console_role,
     _principal_user_id,
     _serialize_console_user,
 )
@@ -27,6 +26,13 @@ from app.config import (
     _login_lockout_seconds,
     _login_max_failures,
 )
+from app.controls import (
+    Principal,
+    hash_password,
+    login_throttle,
+    require_client,
+    verify_password,
+)
 from app.schemas import AuthLoginRequest, AuthRegisterRequest, SwitchOrgRequest
 from app.tenancy import (
     ensure_default_organization,
@@ -36,13 +42,6 @@ from app.tenancy import (
 from app.utils import _normalized_email, is_valid_email
 from database import get_db
 from models import ConsoleUser, Organization, OrganizationMembership
-from security_controls import (
-    Principal,
-    hash_password,
-    login_throttle,
-    require_client,
-    verify_password,
-)
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
@@ -326,7 +325,7 @@ def _auth_session_payload_for_org(
     org_id: int,
     org_role: str,
 ) -> dict[str, Any]:
-    from security_controls import create_jwt
+    from app.controls import create_jwt
 
     token, expires_at = create_jwt(
         subject=f"console-user:{user.id}",

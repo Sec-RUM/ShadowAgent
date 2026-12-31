@@ -1,0 +1,7 @@
+# PostgreSQL support for the backend (optional extra).
+# Install alongside the runtime or dev requirements:
+#   pip install -r requirements-postgres.txt
+# Then point SHADOW_AGENT_DATABASE_URL at postgresql://user:pass@host:5432/db
+# (postgres:// and plain postgresql:// URLs are normalized to psycopg v3).
+-r requirements.txt
+psycopg[binary]==3.3.11

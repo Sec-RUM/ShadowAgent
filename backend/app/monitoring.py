@@ -10,11 +10,11 @@ from fastapi import HTTPException
 from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import InstrumentedAttribute, Query, Session
 
+from app.controls import Principal
 from app.schemas import EventBucket, EventCounts, EventSummary, EventWindow, ThreatCount
 from app.tenancy import scoped_query
 from app.utils import _utc_timestamp, utc_now
 from models import InterceptLog
-from security_controls import Principal
 
 # Each window has an exact duration and a bounded number of equal-width bins.
 _WINDOWS: dict[EventWindow, tuple[int, timedelta]] = {

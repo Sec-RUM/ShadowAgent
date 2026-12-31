@@ -1,6 +1,6 @@
 import type { IconComponent } from "./components/ui-kit";
 
-export type ViewKey = "chat" | "overview" | "metrics" | "logs" | "approvals" | "policies" | "rules" | "keys" | "orgs" | "gateway" | "settings" | "help";
+export type ViewKey = "chat" | "overview" | "metrics" | "logs" | "approvals" | "greyband" | "policies" | "rules" | "keys" | "orgs" | "usage" | "budgets" | "gateway" | "settings" | "help";
 
 export type SessionUser = {
   id: string;
@@ -315,4 +315,112 @@ export type MetricsHistoryPoint = {
   serverErrors: number;
   latencySum: number;
   latencyCount: number;
+};
+
+export type UsageAggregate = {
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number | null;
+  unpriced_requests: number;
+};
+
+export type UsageSummary = {
+  window: { since: string; until: string };
+  currency: string;
+  totals: UsageAggregate;
+  by_model: Array<UsageAggregate & { model: string }>;
+  by_key: Array<UsageAggregate & { api_key_id: number | null; key_prefix: string }>;
+  by_org: Array<UsageAggregate & { org_id: number | null }>;
+};
+
+export type BudgetPeriod = "day" | "month";
+
+export type BudgetStatus = {
+  period_key: string;
+  period_start: string;
+  period_end: string;
+  tokens_used: number;
+  cost_usd_used: number | null;
+  unpriced_requests: number;
+  token_usage_percent: number | null;
+  cost_usage_percent: number | null;
+  soft_threshold_reached: boolean;
+  hard_limit_exceeded: boolean;
+};
+
+export type BudgetPolicyItem = {
+  id: number;
+  org_id: number | null;
+  api_key_id: number | null;
+  model: string | null;
+  name: string;
+  period: BudgetPeriod;
+  token_limit: number | null;
+  cost_limit_usd: number | null;
+  soft_threshold_percent: number;
+  enabled: boolean;
+  last_soft_alert_period: string | null;
+  can_manage: boolean;
+  created_at: string;
+  updated_at: string;
+  status: BudgetStatus;
+};
+
+export type BudgetDraft = {
+  name: string;
+  org_id: string;
+  api_key_id: string;
+  model: string;
+  period: BudgetPeriod;
+  token_limit: string;
+  cost_limit_usd: string;
+  soft_threshold_percent: string;
+  enabled: boolean;
+};
+
+export type GreybandLabelVerdict = "attack" | "benign" | "unsure" | "unlabeled";
+
+export type GreybandCandidate = {
+  log_id: number;
+  request_id: string;
+  timestamp: string;
+  threat_type: string;
+  action_taken: string;
+  layer: string;
+  reason: string;
+  score: number;
+  language: string;
+  text: string;
+  labeled: boolean;
+  label: "attack" | "benign" | "unsure" | null;
+  label_id: number | null;
+  labeled_by: string;
+  note: string;
+  labeled_at: string;
+};
+
+export type GreybandPage = {
+  items: GreybandCandidate[];
+  next_cursor: string | null;
+  limit: number;
+};
+
+export type GreybandStats = {
+  window: { since: string; until: string };
+  total_events: number;
+  action_counts: { Blocked: number; Monitored: number; Redacted: number };
+  monitored_events: number;
+  model_responses: number;
+  grey_band_rate: number | null;
+  monitored_share: number | null;
+  labels: { attack: number; benign: number; unsure: number; unlabeled: number };
+  benign_feedback: number;
+  false_positive_rate: number | null;
+  score_histogram: Array<{ bucket: string; count: number }>;
+  by_language: Array<{ language: string; count: number }>;
+  by_layer: Array<{ layer: string; count: number }>;
+  by_rule: Array<{ rule: string; count: number }>;
+  truncated: boolean;
 };

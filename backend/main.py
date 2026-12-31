@@ -1,3 +1,5 @@
+# ruff: noqa: E402
+# load_local_env() below must run before app.* imports read environment variables.
 """Shadow Agent FastAPI gateway — application wiring.
 
 Endpoint logic lives in the ``app`` package:
@@ -18,15 +20,24 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import TimeoutError as DatabasePoolTimeout
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from env_loader import load_local_env
 
 load_local_env()
 
+from app import sso
+from app.anthropic_compat import anthropic_error_body, is_anthropic_message_path
 from app.audit import audit_log_executor
+from app.budgets import BudgetExceeded
 from app.config import (
     _allowed_origins,
     _upstream_retry_max,
@@ -35,31 +46,43 @@ from app.config import (
     docs_urls,
     proxy_mode,
 )
+from app.controls import rate_limit_middleware, shared_state_backend
 from app.dlp import log_redact_mode
 from app.logging_setup import configure_logging
-from app.metrics import MetricsMiddleware, router as metrics_router
+from app.metrics import MetricsMiddleware
+from app.metrics import router as metrics_router
+from app.rate_limits import RateLimitExceeded
+from app.readiness import check_readiness
 from app.request_guards import BodySizeLimitMiddleware, max_body_bytes
 from app.retention import cleanup_interval_seconds, run_retention_cleanup
 from app.routers import (
     api_keys,
     auth,
+    budgets,
     gateway,
+    greyband,
+    messages,
     monitoring,
     orgs,
     policies,
     replays,
+    responses,
     rules,
     tool_execution,
     tool_policies,
+    usage,
 )
-from app import sso
-from app.tenancy import ensure_default_organization
-from app.upstream import _close_upstream_client
-from database import SessionLocal, init_database, record_pool_timeout
-from security_controls import rate_limit_middleware, shared_state_backend
-from security_engine import (
+from app.security import (
     ensure_default_security_policies,
     ensure_default_tool_policies,
+)
+from app.tenancy import ensure_default_organization
+from app.upstream import _close_upstream_client
+from database import (
+    SessionLocal,
+    init_database,
+    record_pool_timeout,
+    startup_bootstrap_lock,
 )
 
 # Keep the log sink off the event loop: a synchronous sink turns log volume into
@@ -120,12 +143,14 @@ def _log_startup_posture() -> None:
 
 @asynccontextmanager
 async def _app_lifespan(app: FastAPI):
-    from app import events as event_bus
     from app import alerts as alert_bus
+    from app import events as event_bus
 
     _log_startup_posture()
     event_bus.bind_main_loop(asyncio.get_running_loop())
     alert_bus.bind_main_loop(asyncio.get_running_loop())
+    if event_bus.start_shared_bridge():
+        logger.info("SSE event bus bridged across instances via Redis")
     retention_task = asyncio.create_task(_retention_cleanup_loop())
     alert_task = asyncio.create_task(alert_bus.alert_dispatcher_loop())
     yield
@@ -134,6 +159,8 @@ async def _app_lifespan(app: FastAPI):
     for task in (retention_task, alert_task):
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    event_bus.stop_shared_bridge()
+    alert_bus.bind_main_loop(None)
     await _close_upstream_client()
     audit_log_executor.shutdown(wait=True)
 
@@ -166,6 +193,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # The console downloads usage CSV cross-origin and reads the server's
+    # filename (and truncation flag) from response headers.
+    expose_headers=["Content-Disposition", "X-Shadow-Agent-Truncated"],
 )
 app.add_middleware(MetricsMiddleware)
 app.middleware("http")(rate_limit_middleware)
@@ -204,6 +234,71 @@ async def _database_pool_timeout(_request: Request, _exc: DatabasePoolTimeout) -
         headers={"Retry-After": "1"},
     )
 
+@app.exception_handler(RateLimitExceeded)
+async def _data_plane_rate_limited(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    """Per-key / per-org quota rejection: same envelope shape as the IP limiter."""
+    detail = {
+        "error": "rate_limited",
+        "message": "Too many requests. Try again later.",
+        "retry_after_seconds": exc.retry_after_seconds,
+        "dimension": exc.dimension,
+    }
+    if is_anthropic_message_path(request.url.path):
+        content = anthropic_error_body(detail, 429)
+    else:
+        content = detail
+    return JSONResponse(
+        status_code=429,
+        content=content,
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+@app.exception_handler(BudgetExceeded)
+async def _budget_exceeded(request: Request, exc: BudgetExceeded) -> JSONResponse:
+    """Hard budget limit rejection: HTTP 402 with a code distinct from 429."""
+    detail = exc.detail
+    if is_anthropic_message_path(request.url.path):
+        content = anthropic_error_body(detail, 402)
+    else:
+        content = detail
+    return JSONResponse(
+        status_code=402,
+        content=content,
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_with_anthropic_shape(request: Request, exc: StarletteHTTPException):
+    """Render ``/api/v1/messages`` errors in Anthropic's envelope; others default."""
+    if is_anthropic_message_path(request.url.path):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=anthropic_error_body(exc.detail, exc.status_code),
+            headers=getattr(exc, "headers", None),
+        )
+    return await http_exception_handler(request, exc)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_with_anthropic_shape(
+    request: Request, exc: RequestValidationError
+):
+    if is_anthropic_message_path(request.url.path):
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        location = ".".join(str(part) for part in first.get("loc", []))
+        message = f"{location}: {first.get('msg', 'invalid request')}" if location else "Invalid request."
+        return JSONResponse(
+            status_code=400,
+            content=anthropic_error_body(
+                {"error": "invalid_request_error", "message": message}, 400
+            ),
+        )
+    return await request_validation_exception_handler(request, exc)
+
+
 app.include_router(auth.router)
 app.include_router(api_keys.router)
 app.include_router(monitoring.router)
@@ -214,11 +309,13 @@ app.include_router(rules.router)
 app.include_router(orgs.router)
 app.include_router(sso.router)
 app.include_router(gateway.router)
+app.include_router(responses.router)
+app.include_router(messages.router)
 app.include_router(tool_execution.router)
+app.include_router(usage.router)
+app.include_router(budgets.router)
+app.include_router(greyband.router)
 app.include_router(metrics_router)
-
-init_database()
-
 
 def _seed_default_configuration() -> None:
     db = SessionLocal()
@@ -230,7 +327,11 @@ def _seed_default_configuration() -> None:
         db.close()
 
 
-_seed_default_configuration()
+# Under `uvicorn --workers N` every worker imports this module concurrently;
+# the PostgreSQL advisory lock serializes create_all + default seeding.
+with startup_bootstrap_lock():
+    init_database()
+    _seed_default_configuration()
 
 
 @app.get("/health")
@@ -241,3 +342,13 @@ async def health() -> dict[str, Any]:
         "proxy_mode": proxy_mode(),
         "shared_state": shared_state_backend(),
     }
+
+
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    """Readiness: fail closed on DB loss, stale schema, or configured-Dead Redis."""
+    result = check_readiness()
+    return JSONResponse(
+        status_code=200 if result["status"] == "ready" else 503,
+        content=result,
+    )

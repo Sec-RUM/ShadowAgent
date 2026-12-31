@@ -17,8 +17,8 @@ from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.security import AuditDecision
 from models import CustomRule
-from security_engine import AuditDecision
 
 if TYPE_CHECKING:
     pass

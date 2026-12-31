@@ -7,6 +7,7 @@ Cardinality stays bounded because paths are normalized to route templates
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -16,9 +17,8 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app.controls import Principal, require_admin
 from app.logging_setup import log_stats
-from security_controls import Principal, require_admin
-
 
 LATENCY_BUCKETS = (
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
@@ -68,6 +68,100 @@ _semantic_buckets: dict[tuple[str, float], int] = defaultdict(int)
 _semantic_sums: dict[str, float] = defaultdict(float)
 _semantic_counts: dict[str, int] = defaultdict(int)
 _body_rejected: dict[str, int] = defaultdict(int)
+_rate_limited: dict[str, int] = defaultdict(int)
+_RATE_LIMIT_DIMENSIONS = frozenset({"key", "org", "ip"})
+
+# --- usage / cost metrics ----------------------------------------------------
+#
+# Model names are caller-visible values from a configurable upstream. Keep the
+# label space bounded: an explicit allowlist when the deployment enumerates its
+# models, otherwise the same 64-value cap the other label families use. Cost is
+# only accumulated for priced models; unpriced traffic still bumps the request
+# and token counters (and the API reports `unpriced_requests`).
+_seen_usage_models: set[str] = set()
+_usage_requests: dict[tuple[str, str], int] = defaultdict(int)  # (endpoint, model)
+_usage_tokens: dict[tuple[str, str], int] = defaultdict(int)  # (model, kind)
+_usage_cost_usd: dict[str, float] = defaultdict(float)  # model
+_USAGE_ENDPOINTS = frozenset({"chat", "responses", "messages"})
+_USAGE_TOKEN_KINDS = frozenset({"prompt", "completion"})
+
+
+def _usage_model_label(model: str) -> str:
+    raw = os.getenv("SHADOW_AGENT_METRICS_MODEL_ALLOWLIST", "").strip()
+    if raw:
+        allowlist = {item.strip() for item in raw.split(",") if item.strip()}
+        return model if model in allowlist else OTHER_LABEL
+    return _bounded_label(_seen_usage_models, model or OTHER_LABEL)
+
+
+def record_usage_metrics(
+    *,
+    endpoint: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    estimated_cost: float | None,
+) -> None:
+    label = _usage_model_label(model)
+    normalized_endpoint = endpoint if endpoint in _USAGE_ENDPOINTS else OTHER_LABEL
+    with _lock:
+        _usage_requests[(normalized_endpoint, label)] += 1
+        if prompt_tokens:
+            _usage_tokens[(label, "prompt")] += int(prompt_tokens)
+        if completion_tokens:
+            _usage_tokens[(label, "completion")] += int(completion_tokens)
+        if estimated_cost is not None:
+            _usage_cost_usd[label] += float(estimated_cost)
+
+# --- budget governance metrics -----------------------------------------------
+#
+# ``shadow_agent_budget_usage_ratio`` is the fraction of the configured limit
+# consumed in the current period (1.0 = at the hard limit, >1 after an
+# eventual-consistency overshoot). Series are keyed by this process's latest
+# evaluation, so a deleted budget's series disappears when the router clears it.
+_BUDGET_DIMENSIONS = frozenset({"tokens", "cost_usd"})
+_budget_rejected: dict[str, int] = defaultdict(int)
+_budget_soft_alerts = 0
+_budget_usage_ratio: dict[tuple[str, str, str, str], float] = {}
+
+
+def record_budget_usage_ratio(
+    *, budget_id: int, scope: str, period: str, dimension: str, ratio: float
+) -> None:
+    """Record the current period's usage fraction for one budget limit."""
+    with _lock:
+        _budget_usage_ratio[
+            (
+                str(budget_id),
+                scope,
+                period,
+                dimension if dimension in _BUDGET_DIMENSIONS else OTHER_LABEL,
+            )
+        ] = float(ratio)
+
+
+def clear_budget_metrics(budget_id: int) -> None:
+    """Drop usage-ratio series for a deleted or edited budget."""
+    key_prefix = str(budget_id)
+    with _lock:
+        for key in [key for key in _budget_usage_ratio if key[0] == key_prefix]:
+            _budget_usage_ratio.pop(key, None)
+
+
+def record_budget_rejected(*, dimension: str) -> None:
+    """Count one request rejected because a budget hard limit was reached."""
+    with _lock:
+        _budget_rejected[
+            dimension if dimension in _BUDGET_DIMENSIONS else OTHER_LABEL
+        ] += 1
+
+
+def record_budget_soft_alert() -> None:
+    """Count one soft-threshold alert (at most one per budget per period)."""
+    global _budget_soft_alerts
+    with _lock:
+        _budget_soft_alerts += 1
+
 
 _seen_layers: set[str] = set()
 _seen_threat_types: set[str] = set()
@@ -163,6 +257,59 @@ def record_body_rejected(*, reason: str) -> None:
     with _lock:
         _body_rejected[
             reason if reason in _BODY_REJECT_REASONS else OTHER_LABEL
+        ] += 1
+
+
+def record_rate_limited(*, dimension: str) -> None:
+    """Count one request refused with HTTP 429, by which budget fired."""
+    with _lock:
+        _rate_limited[
+            dimension if dimension in _RATE_LIMIT_DIMENSIONS else OTHER_LABEL
+        ] += 1
+
+
+# --- grey-band drift metrics --------------------------------------------------
+#
+# Monitored events are the operational signal for detection drift: a rising
+# grey-band rate or a cluster of ``benign`` labels means the threshold
+# neighbourhood is drifting. Labels are bounded constants; layers use the same
+# 64-value cap as the other label families. ``shadow_agent_greyband_rate`` is a
+# process-lifetime ratio (Monitored events / model responses) for dashboards;
+# windowed DB-backed rates live at ``GET /api/v1/greyband/stats``.
+GREYBAND_LANGUAGES = frozenset({"zh", "en", "other"})
+GREYBAND_LABELS = frozenset({"attack", "benign", "unsure"})
+_greyband_events: dict[tuple[str, str], int] = defaultdict(int)
+_greyband_labels: dict[str, int] = defaultdict(int)
+_greyband_scores: dict[float, int] = defaultdict(int)
+_greyband_score_sum = 0.0
+_greyband_score_count = 0
+
+
+def record_greyband_event(*, layer: str, language: str, score: float) -> None:
+    """Count one Monitored (grey-band) event written to the intercept log."""
+    global _greyband_score_sum, _greyband_score_count
+    value = float(score)
+    with _lock:
+        _greyband_events[
+            (
+                _bounded_label(_seen_layers, layer),
+                language if language in GREYBAND_LANGUAGES else OTHER_LABEL,
+            )
+        ] += 1
+        _greyband_score_sum += value
+        _greyband_score_count += 1
+        for bucket in SEMANTIC_SCORE_BUCKETS:
+            if value <= bucket:
+                _greyband_scores[bucket] += 1
+                break
+        _greyband_scores[float("inf")] += 1
+
+
+def record_greyband_label(label: str) -> None:
+    """Count one human label recorded for a grey-band event."""
+    with _lock:
+        _greyband_labels[
+            label if label in GREYBAND_LABELS else OTHER_LABEL
         ] += 1
 
 
@@ -415,7 +562,19 @@ def render_metrics() -> str:
         semantic_sum_snapshot = dict(_semantic_sums)
         semantic_count_snapshot = dict(_semantic_counts)
         body_rejected_snapshot = dict(_body_rejected)
+        rate_limited_snapshot = dict(_rate_limited)
+        usage_requests_snapshot = dict(_usage_requests)
+        usage_tokens_snapshot = dict(_usage_tokens)
+        usage_cost_snapshot = dict(_usage_cost_usd)
         upstream_retry_snapshot = dict(_upstream_retries)
+        budget_rejected_snapshot = dict(_budget_rejected)
+        budget_usage_snapshot = dict(_budget_usage_ratio)
+        budget_soft_alerts_snapshot = _budget_soft_alerts
+        greyband_events_snapshot = dict(_greyband_events)
+        greyband_labels_snapshot = dict(_greyband_labels)
+        greyband_scores_snapshot = dict(_greyband_scores)
+        greyband_score_sum_snapshot = _greyband_score_sum
+        greyband_score_count_snapshot = _greyband_score_count
 
     lines.append("# HELP shadow_agent_http_requests_total Total HTTP requests handled.")
     lines.append("# TYPE shadow_agent_http_requests_total counter")
@@ -520,6 +679,105 @@ def render_metrics() -> str:
             % (_escape_label(table), count)
         )
 
+    lines.append("# HELP shadow_agent_rate_limited_total Requests refused with HTTP 429, by budget dimension.")
+    lines.append("# TYPE shadow_agent_rate_limited_total counter")
+    for dimension in sorted(_RATE_LIMIT_DIMENSIONS | {OTHER_LABEL}):
+        lines.append(
+            'shadow_agent_rate_limited_total{dimension="%s"} %d'
+            % (_escape_label(dimension), rate_limited_snapshot.get(dimension, 0))
+        )
+
+    lines.append("# HELP shadow_agent_usage_requests_total Model responses that reported token usage, by endpoint and model.")
+    lines.append("# TYPE shadow_agent_usage_requests_total counter")
+    for (endpoint, label), count in sorted(usage_requests_snapshot.items()):
+        lines.append(
+            'shadow_agent_usage_requests_total{endpoint="%s",model="%s"} %d'
+            % (_escape_label(endpoint), _escape_label(label), count)
+        )
+
+    lines.append("# HELP shadow_agent_usage_tokens_total Tokens reported by upstream model responses, by model and kind.")
+    lines.append("# TYPE shadow_agent_usage_tokens_total counter")
+    for (model_label, kind), count in sorted(usage_tokens_snapshot.items()):
+        lines.append(
+            'shadow_agent_usage_tokens_total{model="%s",kind="%s"} %d'
+            % (_escape_label(model_label), _escape_label(kind), count)
+        )
+
+    lines.append("# HELP shadow_agent_usage_cost_usd_total Estimated USD cost of priced model usage, by model.")
+    lines.append("# TYPE shadow_agent_usage_cost_usd_total counter")
+    for model_label, amount in sorted(usage_cost_snapshot.items()):
+        lines.append(
+            'shadow_agent_usage_cost_usd_total{model="%s"} %.8f'
+            % (_escape_label(model_label), amount)
+        )
+
+    lines.append("# HELP shadow_agent_budget_usage_ratio Current budget period usage as a fraction of the configured limit (1.0 = at the hard limit).")
+    lines.append("# TYPE shadow_agent_budget_usage_ratio gauge")
+    for (budget_id, scope, period, dimension), ratio in sorted(budget_usage_snapshot.items()):
+        lines.append(
+            'shadow_agent_budget_usage_ratio{budget_id="%s",scope="%s",period="%s",dimension="%s"} %.6f'
+            % (
+                _escape_label(budget_id),
+                _escape_label(scope),
+                _escape_label(period),
+                _escape_label(dimension),
+                ratio,
+            )
+        )
+
+    lines.append("# HELP shadow_agent_budget_rejected_total Requests rejected because a budget hard limit was reached, by limit dimension.")
+    lines.append("# TYPE shadow_agent_budget_rejected_total counter")
+    for dimension in sorted(_BUDGET_DIMENSIONS | {OTHER_LABEL}):
+        lines.append(
+            'shadow_agent_budget_rejected_total{dimension="%s"} %d'
+            % (_escape_label(dimension), budget_rejected_snapshot.get(dimension, 0))
+        )
+
+    lines.append("# HELP shadow_agent_budget_soft_alerts_total Soft-threshold budget alerts emitted (at most one per budget per period).")
+    lines.append("# TYPE shadow_agent_budget_soft_alerts_total counter")
+    lines.append("shadow_agent_budget_soft_alerts_total %d" % budget_soft_alerts_snapshot)
+
+    greyband_total = sum(greyband_events_snapshot.values())
+    usage_total = sum(usage_requests_snapshot.values())
+    greyband_rate = greyband_total / usage_total if usage_total else 0.0
+    lines.append("# HELP shadow_agent_greyband_events_total Monitored (grey-band) events written to the intercept log, by layer and language.")
+    lines.append("# TYPE shadow_agent_greyband_events_total counter")
+    for (layer, language), count in sorted(greyband_events_snapshot.items()):
+        lines.append(
+            'shadow_agent_greyband_events_total{layer="%s",language="%s"} %d'
+            % (_escape_label(layer), _escape_label(language), count)
+        )
+
+    lines.append("# HELP shadow_agent_greyband_labels_total Human labels recorded on grey-band events, by verdict (benign = false-positive feedback).")
+    lines.append("# TYPE shadow_agent_greyband_labels_total counter")
+    for label in sorted(GREYBAND_LABELS | {OTHER_LABEL}):
+        lines.append(
+            'shadow_agent_greyband_labels_total{label="%s"} %d'
+            % (_escape_label(label), greyband_labels_snapshot.get(label, 0))
+        )
+
+    lines.append("# HELP shadow_agent_greyband_rate Process-lifetime Monitored events divided by model responses; use /api/v1/greyband/stats for windowed database rates.")
+    lines.append("# TYPE shadow_agent_greyband_rate gauge")
+    lines.append("shadow_agent_greyband_rate %.6f" % greyband_rate)
+
+    lines.append("# HELP shadow_agent_greyband_score Raw risk score of Monitored (grey-band) events.")
+    lines.append("# TYPE shadow_agent_greyband_score histogram")
+    for bucket in SEMANTIC_SCORE_BUCKETS:
+        lines.append(
+            'shadow_agent_greyband_score_bucket{le="%s"} %d'
+            % (_format_le(bucket), greyband_scores_snapshot.get(bucket, 0))
+        )
+    lines.append(
+        'shadow_agent_greyband_score_bucket{le="+Inf"} %d'
+        % greyband_scores_snapshot.get(float("inf"), 0)
+    )
+    lines.append(
+        "shadow_agent_greyband_score_sum %.6f" % greyband_score_sum_snapshot
+    )
+    lines.append(
+        "shadow_agent_greyband_score_count %d" % greyband_score_count_snapshot
+    )
+
     lines.append("# HELP shadow_agent_upstream_retries_total Upstream delivery attempts that were retried, by reason.")
     lines.append("# TYPE shadow_agent_upstream_retries_total counter")
     for reason in sorted(_UPSTREAM_RETRY_REASONS | {OTHER_LABEL}):
@@ -577,7 +835,49 @@ def metrics_snapshot() -> dict[str, Any]:
             },
             "dlp_matches": dict(_dlp_matches),
             "body_rejected": dict(_body_rejected),
+            "rate_limited": dict(_rate_limited),
+            "usage": {
+                "requests": {
+                    f"{endpoint}|{model}": count
+                    for (endpoint, model), count in _usage_requests.items()
+                },
+                "tokens": {
+                    f"{model}|{kind}": count
+                    for (model, kind), count in _usage_tokens.items()
+                },
+                "cost_usd": {model: round(amount, 8) for model, amount in _usage_cost_usd.items()},
+            },
             "upstream_retries": dict(_upstream_retries),
+            "budget": {
+                "usage_ratios": {
+                    f"{budget_id}|{scope}|{period}|{dimension}": round(ratio, 6)
+                    for (budget_id, scope, period, dimension), ratio in _budget_usage_ratio.items()
+                },
+                "rejected": dict(_budget_rejected),
+                "soft_alerts": _budget_soft_alerts,
+            },
+            "greyband": {
+                "events": {
+                    f"{layer}|{language}": count
+                    for (layer, language), count in _greyband_events.items()
+                },
+                "labels": dict(_greyband_labels),
+                "scores": {
+                    ("+Inf" if bucket == float("inf") else _format_le(bucket)): count
+                    for bucket, count in _greyband_scores.items()
+                },
+                "score_sum": round(_greyband_score_sum, 6),
+                "score_count": _greyband_score_count,
+                "rate": round(
+                    (
+                        sum(_greyband_events.values())
+                        / sum(_usage_requests.values())
+                    )
+                    if sum(_usage_requests.values())
+                    else 0.0,
+                    6,
+                ),
+            },
             "db_pool": _pool_snapshot(),
             "logging": log_stats(),
             "remote_fallback": _remote_fallback_snapshot(),

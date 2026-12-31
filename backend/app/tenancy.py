@@ -26,9 +26,9 @@ from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.controls import Principal, require_admin
 from database import get_db
 from models import Organization, OrganizationMembership
-from security_controls import Principal, require_admin
 
 logger = logging.getLogger("shadow_agent.tenancy")
 
@@ -55,7 +55,7 @@ _BACKFILL_TABLE_NAMES = (
 )
 
 # Rows in these tables are only backfilled when they are user-created
-# (system_managed = 0); seeded defaults remain platform-shared.
+# (system_managed = FALSE); seeded defaults remain platform-shared.
 _BACKFILL_USER_CREATED_ONLY = {
     "security_policies": True,
     "tool_policies": True,
@@ -133,8 +133,9 @@ def ensure_default_organization(db: Session) -> Organization:
 def _backfill_null_org_rows(db: Session, org_id: int) -> int:
     """Assign pre-existing platform rows to the default organization."""
 
-    from database import engine
     from sqlalchemy import text
+
+    from database import engine
 
     total = 0
     with engine.begin() as connection:
@@ -150,7 +151,7 @@ def _backfill_null_org_rows(db: Session, org_id: int) -> int:
             result = connection.execute(
                 text(
                     f"UPDATE {table} SET org_id = :org_id "
-                    "WHERE org_id IS NULL AND system_managed = 0"
+                    "WHERE org_id IS NULL AND system_managed = FALSE"
                 ),
                 {"org_id": org_id},
             )

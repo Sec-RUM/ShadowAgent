@@ -1,0 +1,36 @@
+# GitHub auto-generated release notes configuration.
+#
+# The release workflow publishes notes generated from CHANGELOG.md by
+# backend/tools/release_notes.py (the enforced source of truth). This file is
+# the repository-level template/categorization used when someone creates a
+# release manually from the GitHub UI or re-runs the auto-notes generator.
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+    authors:
+      - dependabot
+      - dependabot[bot]
+  categories:
+    - title: 安全与检测
+      labels:
+        - security
+        - detection
+        - benchmark
+    - title: 网关与协议
+      labels:
+        - gateway
+        - api
+    - title: 控制台与运营
+      labels:
+        - frontend
+        - console
+        - operations
+    - title: 发布工程与供应链
+      labels:
+        - release
+        - ci
+        - supply-chain
+    - title: 其他变更
+      labels:
+        - "*"

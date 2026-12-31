@@ -1,0 +1,409 @@
+name: Release
+
+# Tag-driven release pipeline:
+#   validate -> build + package smoke (Python wheel/sdist, TypeScript tarball)
+#            -> controlled publish (PyPI/TestPyPI, npm)
+#            -> container images (GHCR, SBOM + provenance, cosign keyless sign)
+#            -> GitHub Release notes generated from CHANGELOG.md
+#
+# Manual dispatch defaults to a safe dry-run: all builds and checks run, but
+# nothing is published, pushed or signed. Publishing is gated by protected
+# GitHub Environments (pypi / testpypi / npm-release); see docs/releasing.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "发布目标（dry-run 只构建校验；testpypi/pypi 走受保护 environment 发布；tag 推送默认读取仓库变量 RELEASE_PUBLISH_TARGET 或 pypi）"
+        type: choice
+        options: [dry-run, testpypi, pypi]
+        default: dry-run
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      target: ${{ steps.target.outputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install test dependencies
+        working-directory: backend
+        run: pip install -r requirements-dev.txt
+
+      - name: Guard version consistency, CHANGELOG and supply chain
+        working-directory: backend
+        run: >-
+          python -m pytest
+          tests/test_version_consistency.py
+          tests/test_release_engineering.py
+          tests/test_ci_gates.py
+          -v
+
+      - name: Resolve publish target
+        id: target
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          RELEASE_PUBLISH_TARGET: ${{ vars.RELEASE_PUBLISH_TARGET }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            target="${RELEASE_PUBLISH_TARGET:-pypi}"
+          else
+            target="${INPUT_TARGET:-dry-run}"
+          fi
+          case "$target" in
+            dry-run|testpypi|pypi) ;;
+            *) echo "invalid publish target: $target" >&2; exit 1 ;;
+          esac
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "Publish target: $target"
+
+      - name: Read release version
+        id: meta
+        run: |
+          version="$(python backend/tools/release_notes.py --print-version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Release version: $version"
+
+      - name: Validate release notes (tag must match version)
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          if [ -n "$TAG" ]; then
+            python backend/tools/release_notes.py --check --tag "$TAG"
+          else
+            python backend/tools/release_notes.py --check
+          fi
+
+      - name: Generate release notes from CHANGELOG
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -n "$TAG" ]; then
+            python backend/tools/release_notes.py --tag "$TAG" --output release-notes.md
+          else
+            python backend/tools/release_notes.py --output release-notes.md
+          fi
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  python-sdk:
+    name: Python SDK build & package smoke
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tooling
+        run: pip install "build>=1.2,<2" "twine>=6,<7"
+
+      - name: Build sdist and wheel
+        run: python -m build sdk/python --outdir sdk/python/dist
+
+      - name: Check package metadata (twine)
+        run: python -m twine check --strict sdk/python/dist/*
+
+      - name: Installed package smoke (fresh venv)
+        run: |
+          python backend/tools/sdk_pack_smoke.py \
+            --wheel sdk/python/dist/shadowagent-*.whl \
+            --sdist sdk/python/dist/shadowagent-*.tar.gz
+
+      - name: Upload Python SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-python-dist
+          path: sdk/python/dist/*
+          if-no-files-found: error
+
+  typescript-sdk:
+    name: TypeScript SDK build & pack smoke
+    needs: validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dev dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Pack smoke (tarball install + ESM/CJS/types)
+        run: npm run pack:smoke
+
+      - name: Publish dry-run
+        run: npm publish --dry-run --ignore-scripts
+
+      - name: Pack tarball artifact
+        run: npm pack --pack-destination dist
+
+      - name: Upload TypeScript SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-typescript-dist
+          path: sdk/typescript/dist/*.tgz
+          if-no-files-found: error
+
+  publish-python:
+    name: Publish Python SDK (${{ needs.validate.outputs.target }})
+    needs: [validate, python-sdk]
+    if: needs.validate.outputs.target == 'testpypi' || needs.validate.outputs.target == 'pypi'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.validate.outputs.target }}
+    permissions:
+      id-token: write
+    steps:
+      - name: Download Python SDK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-python-dist
+          path: dist
+
+      - name: Publish to TestPyPI
+        if: needs.validate.outputs.target == 'testpypi'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+
+      - name: Publish to PyPI
+        if: needs.validate.outputs.target == 'pypi'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-npm:
+    name: Publish TypeScript SDK (npm)
+    needs: [validate, typescript-sdk]
+    if: needs.validate.outputs.target == 'pypi'
+    runs-on: ubuntu-latest
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Download built tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-typescript-dist
+          path: sdk/typescript/dist
+
+      - name: Verify tarball version matches release
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: test -f "dist/shadowagent-${VERSION}.tgz"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: npm publish "dist/shadowagent-${VERSION}.tgz" --access public --provenance --ignore-scripts
+
+  docker-images:
+    name: Image SBOM, provenance & signing (${{ matrix.service }})
+    needs: [validate, python-sdk, typescript-sdk]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: backend
+            context: ./backend
+          - service: frontend
+            context: ./frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set lowercase image name
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "IMAGE_NAME=ghcr.io/${owner}/shadowagent-${{ matrix.service }}" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build and push with SBOM + provenance attestations
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+          platforms: linux/amd64
+
+      - name: Generate SPDX SBOM (syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: sbom-${{ matrix.service }}.spdx.json
+          upload-artifact: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image digest (keyless)
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE"
+
+      - name: Attest SBOM to image digest
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: cosign attest --yes --type spdxjson --predicate "sbom-${{ matrix.service }}.spdx.json" "$IMAGE"
+
+      - name: Verify signature and SBOM attestation
+        env:
+          IMAGE: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: |
+          identity="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${GITHUB_REF_NAME}$"
+          cosign verify "$IMAGE" \
+            --certificate-identity-regexp "$identity" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          cosign verify-attestation "$IMAGE" \
+            --type spdxjson \
+            --certificate-identity-regexp "$identity" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ matrix.service }}
+          path: sbom-${{ matrix.service }}.spdx.json
+          if-no-files-found: error
+
+  github-release:
+    name: Create GitHub Release from CHANGELOG
+    needs: [validate, python-sdk, typescript-sdk, docker-images]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes
+
+      - name: Download Python SDK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-python-dist
+          path: release-assets/python
+
+      - name: Download TypeScript SDK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-typescript-dist
+          path: release-assets/typescript
+
+      - name: Download SBOM artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sbom-*
+          path: release-assets/sbom
+          merge-multiple: true
+
+      - name: Verify release notes match tag
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          test "$TAG" = "v${VERSION}"
+          test -s release-notes/release-notes.md
+          grep -q "ShadowAgent v${VERSION}" release-notes/release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release-assets/python/* \
+            release-assets/typescript/* \
+            release-assets/sbom/* \
+            --title "ShadowAgent v${VERSION}" \
+            --notes-file release-notes/release-notes.md \
+            --verify-tag

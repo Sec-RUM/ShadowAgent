@@ -1,10 +1,12 @@
 # Shadow Agent console — Next.js production image.
-FROM node:22-alpine AS deps
+# Base image pinned by multi-arch manifest digest (refresh deliberately and
+# update the supply-chain guard in tests/test_release_engineering.py).
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM node:22-alpine AS builder
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
@@ -15,7 +17,7 @@ ENV NEXT_PUBLIC_SHADOW_AGENT_API_BASE=$NEXT_PUBLIC_SHADOW_AGENT_API_BASE
 ENV NEXT_TELEMETRY_DISABLED=1 SHADOW_AGENT_STANDALONE=true
 RUN npm run build
 
-FROM node:22-alpine AS runtime
+FROM node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400 AS runtime
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
 RUN addgroup --system --gid 1001 nodejs \

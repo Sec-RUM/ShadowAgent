@@ -36,6 +36,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
+      - name: Lint (ruff)
+        run: python -m ruff check .
+
+      - name: Type-check (mypy)
+        run: python -m mypy
+
       - name: Run test suite
         run: python -m pytest tests -v
 
@@ -45,7 +51,65 @@ jobs:
         run: |
           python -m alembic upgrade head
           python -m alembic check
-          python -c "import sqlite3; c=sqlite3.connect('/tmp/ci-migration-check.db'); tables=[r[0] for r in c.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")]; expected={'alembic_version','alert_events','approval_requests','audit_logs','console_users','intercept_logs','managed_api_keys','replay_runs','security_policies','tool_policies'}; missing=expected-set(tables); assert not missing, f'missing tables: {missing}'; print('migration check OK:', len(tables), 'tables')"
+          python -c "import sqlite3; c=sqlite3.connect('/tmp/ci-migration-check.db'); tables=[r[0] for r in c.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")]; expected={'alembic_version','alert_events','approval_requests','audit_logs','budget_policies','console_users','intercept_logs','managed_api_keys','replay_runs','security_policies','tool_policies','usage_records','greyband_labels'}; missing=expected-set(tables); assert not missing, f'missing tables: {missing}'; print('migration check OK:', len(tables), 'tables')"
+
+  backend-tests-postgres:
+    if: github.event_name != 'schedule'
+    name: Backend tests (PostgreSQL 16)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: shadowagent
+          POSTGRES_PASSWORD: shadowagent
+          POSTGRES_DB: shadowagent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shadowagent -d shadowagent"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      SHADOW_AGENT_TEST_DATABASE_URL: postgresql+psycopg://shadowagent:shadowagent@127.0.0.1:5432/shadowagent
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-postgres.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt -r requirements-postgres.txt
+
+      - name: Verify Alembic migrations apply cleanly on PostgreSQL
+        env:
+          SHADOW_AGENT_DATABASE_URL: ${{ env.SHADOW_AGENT_TEST_DATABASE_URL }}
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m alembic downgrade base
+          python -m alembic upgrade head
+          python -m alembic check
+          python -c "from sqlalchemy import create_engine, inspect; import os; t=inspect(create_engine(os.environ['SHADOW_AGENT_DATABASE_URL'])).get_table_names(); expected={'alembic_version','alert_events','approval_requests','audit_logs','budget_policies','console_users','custom_rules','greyband_labels','intercept_logs','managed_api_keys','organization_memberships','organizations','replay_runs','security_policies','sso_connections','tool_policies','usage_records'}; missing=expected-set(t); assert not missing, f'missing tables: {missing}'; print('postgres migration check OK:', len(t), 'tables')"
+
+      - name: Run test suite against PostgreSQL
+        run: python -m pytest tests -v
+
+      - name: Backup and restore drill on PostgreSQL
+        run: >-
+          python tools/pg_backup_restore.py drill
+          --source-url postgresql+psycopg://shadowagent:shadowagent@127.0.0.1:5432/shadowagent
+          --target-url postgresql+psycopg://shadowagent:shadowagent@127.0.0.1:5432/shadowagent_restore
+          --backup-file /tmp/shadowagent_restore_drill.dump
+          --docker-image postgres:16-alpine
+          --create-target-db
 
   backend-tests-redis:
     if: github.event_name != 'schedule'
@@ -56,7 +120,7 @@ jobs:
         working-directory: backend
     services:
       redis:
-        image: redis:7-alpine
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports:
           - 6379:6379
         options: >-
@@ -79,7 +143,55 @@ jobs:
         run: pip install -r requirements-dev.txt -r requirements-redis.txt
 
       - name: Run shared-state tests against live Redis
-        run: python -m pytest tests/test_shared_state.py -v
+        run: python -m pytest tests/test_shared_state.py tests/test_rate_limits.py tests/test_multi_instance.py -v
+
+  backend-ha-smoke:
+    if: github.event_name != 'schedule'
+    name: HA smoke (two instances, PostgreSQL + Redis)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+        env:
+          POSTGRES_USER: shadowagent
+          POSTGRES_PASSWORD: shadowagent
+          POSTGRES_DB: shadowagent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shadowagent -d shadowagent"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-postgres.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt -r requirements-postgres.txt -r requirements-redis.txt
+
+      - name: Run two-instance HA smoke test
+        run: >-
+          python tools/ha_smoke.py
+          --database-url postgresql+psycopg://shadowagent:shadowagent@127.0.0.1:5432/shadowagent
+          --redis-url redis://127.0.0.1:6379/0
 
   frontend-build:
     if: github.event_name != 'schedule'
@@ -116,6 +228,73 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  typescript-sdk:
+    if: github.event_name != 'schedule'
+    name: TypeScript SDK (lint, typecheck, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dev dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Pack smoke (install tarball, ESM/CJS/types)
+        run: npm run pack:smoke
+
+      - name: Publish dry-run
+        run: npm publish --dry-run --ignore-scripts
+
+  python-sdk-package:
+    if: github.event_name != 'schedule'
+    name: Python SDK package (build, check, install smoke)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      # Build backends are release tooling only; they never ship in the image.
+      - name: Install build tooling
+        run: pip install "build>=1.2,<2" "twine>=6,<7"
+
+      - name: Build sdist and wheel
+        run: python -m build ../sdk/python --outdir ../sdk/python/dist
+
+      - name: Check package metadata (twine)
+        run: python -m twine check --strict ../sdk/python/dist/*
+
+      - name: Installed package smoke (fresh venv)
+        run: |
+          python tools/sdk_pack_smoke.py \
+            --wheel ../sdk/python/dist/shadowagent-*.whl \
+            --sdist ../sdk/python/dist/shadowagent-*.tar.gz
 
   perf-gate:
     name: Gateway performance gate (manual)

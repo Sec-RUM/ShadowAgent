@@ -13,6 +13,7 @@ Per-table overrides (and <=0 to keep a table forever):
     SHADOW_AGENT_AUDIT_LOG_RETENTION_DAYS
     SHADOW_AGENT_ALERT_RETENTION_DAYS
     SHADOW_AGENT_REPLAY_RETENTION_DAYS
+    SHADOW_AGENT_USAGE_RETENTION_DAYS
 
 The cleanup runs at startup and then every
 SHADOW_AGENT_RETENTION_CLEANUP_INTERVAL_SECONDS (default 3600, min 60).
@@ -31,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.utils import utc_now
 from database import SessionLocal
-from models import AlertEvent, AuditLog, InterceptLog, ReplayRun
+from models import AlertEvent, AuditLog, InterceptLog, ReplayRun, UsageRecord
 
 logger = logging.getLogger("shadow_agent.retention")
 
@@ -48,6 +49,7 @@ _RETENTION_TABLES: tuple[tuple[str, Any, Any, str, int], ...] = (
     ("audit_logs", AuditLog, AuditLog.timestamp, "SHADOW_AGENT_AUDIT_LOG_RETENTION_DAYS", DEFAULT_AUDIT_LOG_RETENTION_DAYS),
     ("alert_events", AlertEvent, AlertEvent.created_at, "SHADOW_AGENT_ALERT_RETENTION_DAYS", DEFAULT_LOG_RETENTION_DAYS),
     ("replay_runs", ReplayRun, ReplayRun.created_at, "SHADOW_AGENT_REPLAY_RETENTION_DAYS", DEFAULT_LOG_RETENTION_DAYS),
+    ("usage_records", UsageRecord, UsageRecord.created_at, "SHADOW_AGENT_USAGE_RETENTION_DAYS", DEFAULT_LOG_RETENTION_DAYS),
 )
 
 
@@ -97,11 +99,14 @@ def _purge_table(db: Session, table_label: str, model: Any, timestamp_column: An
     cutoff = utc_now() - timedelta(days=retention_days)
     purged = 0
     for _ in range(_MAX_BATCHES_PER_CYCLE):
+        # Order by the indexed timestamp column (with id as tie-breaker) so the
+        # batch scan uses the timestamp index instead of walking the PK index;
+        # the DELETE itself targets the primary key of at most _BATCH_SIZE rows.
         expired_ids = [
             row_id
             for (row_id,) in db.query(model.id)
             .filter(timestamp_column < cutoff)
-            .order_by(model.id.asc())
+            .order_by(timestamp_column.asc(), model.id.asc())
             .limit(_BATCH_SIZE)
             .all()
         ]

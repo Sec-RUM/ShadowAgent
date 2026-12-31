@@ -41,7 +41,7 @@ import threading
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 logger = logging.getLogger("shadow_agent.semantic")
 
@@ -77,7 +77,7 @@ FEATURE_BUCKETS = 2**17
 # Without it these scripts tokenize to nothing and the text is invisible.
 # NFKC deliberately does NOT strip zero-width characters: their density is
 # itself a learned attack signal that the corpus relies on.
-UNICODE_NORMALIZATION = "NFKC"
+UNICODE_NORMALIZATION: Final = "NFKC"
 
 # Latin/Cyrillic/Thai script: word-level n-grams (spaces delimit tokens) plus
 # within-word character n-grams for morphology and leetspeak/homoglyph noise.
@@ -269,7 +269,7 @@ def feature_names(text: str) -> set[str]:
     ``_is_plain_word``) additionally contribute within-word character n-grams
     for obfuscation robustness. CJK runs contribute character 1/2/3-grams
     spanning the whole run. Both feed the same hashed bucket space, so a
-    mixed-language text gets both views. 
+    mixed-language text gets both views.
 
     Text is NFKC-normalized first (see ``UNICODE_NORMALIZATION``) so that
     compatibility-character obfuscation cannot hide a payload from the

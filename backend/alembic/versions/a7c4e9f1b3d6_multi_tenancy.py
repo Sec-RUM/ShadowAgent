@@ -19,8 +19,9 @@ platform-shared (NULL org) names stays an application-level check because
 SQL NULL semantics exempt those rows from the index.
 """
 
-from alembic import op
 import sqlalchemy as sa
+
+from alembic import op
 
 revision = "a7c4e9f1b3d6"
 down_revision = "b2e5c8d1a4f7"

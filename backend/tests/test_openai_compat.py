@@ -19,7 +19,6 @@ import pytest
 from conftest import MockUpstreamHandler, normal_payload
 from fastapi.testclient import TestClient
 
-
 # --- standard parameter passthrough -----------------------------------------
 
 _STANDARD_PARAMETERS: dict[str, Any] = {

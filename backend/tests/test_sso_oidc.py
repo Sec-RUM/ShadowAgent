@@ -30,12 +30,11 @@ from urllib.parse import parse_qsl, quote, urlsplit
 import httpx
 import jwt as pyjwt
 import pytest
-from fastapi.testclient import TestClient
 
 # --- module-level RSA signing key (generated once per test session) ----------
-
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
 
 KID = "mock-idp-key-1"
 _PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)

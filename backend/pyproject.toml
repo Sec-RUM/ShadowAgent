@@ -1,0 +1,42 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = [".venv", "__pycache__"]
+
+[tool.ruff.lint]
+# Start from the default bug/import-error classes and add import sorting;
+# stylistic rules (line length, quote style) stay out to keep the gate about
+# defects rather than formatting churn.
+select = ["E4", "E7", "E9", "F", "W", "I"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+# The legacy modules are only partially annotated. ``follow_imports = silent``
+# keeps the gate focused on the typed core without failing on pre-existing
+# annotations elsewhere in the tree.
+follow_imports = "silent"
+warn_unused_configs = true
+warn_redundant_casts = true
+no_implicit_optional = true
+# Typed core: the security/auth packages plus the endpoints and helpers added
+# during modularization. Extend this list as more modules are annotated.
+files = [
+    "app/security",
+    "app/controls",
+    "app/events.py",
+    "app/alerts.py",
+    "app/readiness.py",
+    "app/shared_state.py",
+    "app/rate_limits.py",
+    "app/usage.py",
+    "app/budgets.py",
+    "app/greyband.py",
+    "app/anthropic_compat.py",
+    "app/pipeline.py",
+    "app/routers/responses.py",
+    "app/routers/messages.py",
+    "app/routers/usage.py",
+    "app/routers/budgets.py",
+    "app/routers/greyband.py",
+]

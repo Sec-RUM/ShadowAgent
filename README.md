@@ -43,13 +43,15 @@ docker compose up -d --build --wait
 
 ## 平台能力
 
-- **安全运营控制台**：拦截日志、策略管理、审批工作流、密钥中心、攻击重放
+- **安全运营控制台**：拦截日志、策略管理、审批工作流、密钥中心、攻击重放、灰带标注队列（筛选/快捷标注/批量导出/漂移观测面板）
+- **协议兼容**：OpenAI Chat Completions / Responses API 与 Anthropic Messages API 均可零改造接入（只换 `base_url`），共用同一套注入检测、工具策略与响应 DLP；模型流量按 API Key 限流，可叠加组织级配额
+- **用量与成本**：token 用量按组织 / 密钥 / 模型落库聚合，按配置单价估算成本（未定价记 NULL），控制台可按时间窗口查看并导出 CSV；支持按组织 / API Key / 模型配置日/月 token 与金额预算，软阈值告警（AlertEvent + Webhook）、硬阈值返回 402 拒绝并写审计与 Prometheus 指标
 - **实时告警**：SSE 实时事件流 + 全屏 SOC 安全大屏 + Webhook 推送（Slack/飞书/钉钉，HMAC 签名 + 自动重试）
 - **多租户与 SSO**：组织级数据隔离（日志/策略/规则/密钥按 org 划界）、组织成员与角色管理、按组织配置 OIDC 单点登录（Authorization Code + PKCE，JIT 自动开户）
 - **可观测性**：Prometheus `/metrics`（请求计数/延迟直方图/清理指标），运行状态仪表盘
 - **合规就绪**：GDPR 日志保留期自动清理、管理操作全量审计、[等保 2.0 / GDPR 指引](./docs/compliance/)
 - **语义检测**：内置本地 ML 注入分类器（进程内推理、零网络依赖、零外部依赖），覆盖率感知打分压低域外误报；中英双语语料训练，对 CJK 文本采用字符级 n-gram 建模，并对输入做 NFKC 归一化以封堵全角/数学字母/圈号等兼容字符绕过；签名层按「强/弱档」分级，裸名词（`system prompt` 等）需指令动词佐证才阻断，并对**词内分隔符折叠**后的视图二次匹配，堵住 `instruc.tions` 这类拆分式绕过；**阻断阈值由外部良性探针实测标定**（而非手写常数），阈值邻域另设「疑似灰带」——放行但记为 `Monitored` 留痕，使重训漂移只改变标签而不改变是否 403（留出集 fused：精确率 96.3%、召回 78.8%，其中中文精确率 100%／召回 94.1%）；[公开基准报告](./docs/benchmarks/injection-detection.md)（1105 条标注语料，留出集 + 外部探针双口径评估，含未修误报/漏检缺陷台账）
-- **工程化**：140+ 测试用例、Alembic 迁移、Docker/compose 部署、CI 矩阵（Python 3.11–3.13）、压测基线（约 260 rps，p95 33ms）
+- **工程化**：700+ 测试用例、Alembic 迁移、Docker/compose 部署（SQLite 默认，PostgreSQL 16 一等支持 + CI 全量验证）、CI 矩阵（Python 3.11–3.13）、压测基线（约 260 rps，p95 33ms）
 
 ## 架构
 
@@ -82,8 +84,12 @@ flowchart LR
 | --- | --- |
 | [快速开始](./docs/quickstart.md) | 5 分钟接入：Docker 启动 → 拿 Key → 三行代码 |
 | [后端手册](./backend/README.md) | 全部 API、环境变量、测试、迁移、部署 |
-| [SDK](./sdk/python/) | Python 客户端（同步/异步，拦截决策一等公民处理） |
+| [Python SDK](./sdk/python/) | Python 客户端（同步/异步，拦截决策一等公民处理，`pip install shadowagent`） |
+| [TypeScript SDK](./sdk/typescript/) | TypeScript/Node 客户端（零运行时依赖，ESM + CJS，结构化拦截决策与工具授权，`npm install shadowagent`） |
+| [发布与供应链指南](./docs/releasing.md) | 版本号单一来源、tag 发布流水线、SDK 打包/安装 smoke、镜像 SBOM/cosign 签名校验、Compose 一键升级与回滚 |
 | [注入检测基准](./docs/benchmarks/injection-detection.md) | regex / ML / fused 三引擎指标、分语言召回、延迟与升级路线 |
+| [灰带数据飞轮 SOP](./docs/greyband-flywheel-sop.md) | `Monitored` 标注 → 语料合入 → 语言/范围消融门禁与基准更新 → 发布/回滚 |
+| [长期路线图](./docs/roadmap.md) | 下一阶段规划：生产化/多实例、预算与灰带运营、MCP 与会话级 Agent 安全、平台化路线 |
 | [上线清单](./docs/launch-checklist.md) | 生产环境逐项核对（密钥/架构/合规/性能） |
 | [合规指引](./docs/compliance/) | GDPR 数据映射与等保 2.0 条款对照 |
 
@@ -149,6 +155,14 @@ flowchart LR
       **生产流量下引擎永不触发**）；④ 响应 DLP 覆盖工具调用参数（原只扫 `content`
       → 密钥经 `tool_calls[].function.arguments` **原样外泄**，流式同样盲区）。
       配套新增只读验收工具 `backend/tools/check_openai_compat.py`（exit 0 = 完全兼容）
+- [x] TypeScript/Node SDK（零运行时依赖，ESM + CJS + `.d.ts`，lint / typecheck / build / test 接入 CI）
+- [x] 灰带样本数据闭环（`Monitored` 事件筛选 / 人工标注 / JSONL 导出 → 语料合入与回归流程；不改阈值与模型）
+- [x] Token 用量与成本统计（按 organization / key / model 落库聚合，`GET /api/v1/usage/summary`，未配置单价记 NULL 而非 0）
+- [x] 数据面按 API Key / 组织限流与配额（控制面保持 IP+路径限流；可信代理头需显式开启）
+- [x] 预算与配额治理（`budget_policies` 按组织 / API Key / 模型配置日/月 token 与金额上限；检查顺序 认证→限流→预算→安全检测→上游；软阈值告警、硬阈值 402 `dimension=budget` + 审计 + 指标；控制台「用量与成本」「预算与配额」页与 CSV 导出）
+- [x] 灰带运营控制台 + 数据飞轮 SOP（控制台灰带队列筛选、attack/benign/unsure 快捷标注与备注、JSONL 批量导出、跳转拦截日志、灰带率/分数/语言/规则漂移面板；`GET /api/v1/greyband/stats`；`shadow_agent_greyband_*` 指标；`tools/corpus_gate.py` 语言/范围消融 + 基准更新 + 回归阻断与 `docs/greyband-flywheel-sop.md`）
+- [x] OpenAI Responses API 兼容（`/api/v1/responses`：非流式与 SSE 全事件类型、`function_call` 参数 DLP、终止事件重写）
+- [x] Anthropic Messages API 兼容（`/api/v1/messages`：`x-api-key` / Bearer、`tool_use` / `tool_result` 检测、Anthropic 错误信封与流式 DLP）
 - [x] 未知工具策略显式化：新增 `SHADOW_AGENT_UNKNOWN_TOOL_POLICY`（`deny` 默认 / `allow`）。
       工具策略引擎真正生效后暴露出的关键事实——**未被策略表覆盖的工具全部被拒**，
       真实 Agent 的工具名通常不可穷举；默认保持 `deny` 不静默削弱安全语义，

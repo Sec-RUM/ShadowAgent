@@ -58,8 +58,13 @@ from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import models  # noqa: E402,F401  (registers tables on Base.metadata)
 from app.dlp import apply_response_dlp, scan_text  # noqa: E402
-from app.schemas import ChatCompletionRequest  # noqa: E402
-from app.upstream import _forward_to_upstream, _stream_upstream_response  # noqa: E402
+from app.schemas import ChatCompletionRequest, ResponsesRequest  # noqa: E402
+from app.streaming import ResponsesStream  # noqa: E402
+from app.upstream import (  # noqa: E402
+    _forward_responses_to_upstream,
+    _forward_to_upstream,
+    _stream_upstream_response,
+)
 from database import Base  # noqa: E402
 
 # Fields any OpenAI-compatible client is entitled to send on
@@ -152,11 +157,13 @@ class _FakeClient:
         self.captured_json: dict[str, Any] | None = None
         self.captured_stream_json: dict[str, Any] | None = None
         self.captured_headers: dict[str, str] | None = None
+        self.captured_url: str | None = None
         self._stream_frames = stream_frames or []
 
     async def post(self, url, *, headers=None, json=None, timeout=None):  # noqa: A002
         self.captured_json = json
         self.captured_headers = headers
+        self.captured_url = url
         return _FakeJsonResponse({"choices": [{"message": {"content": "ok"}}]})
 
     def build_request(self, method, url, *, headers=None, json=None):  # noqa: A002
@@ -350,6 +357,137 @@ def check_response_dlp_streaming(output: bytes) -> tuple[bool, list[str]]:
     return not survived, detail
 
 
+# --- OpenAI Responses API compatibility --------------------------------------
+
+RESPONSES_FIELDS: dict[str, Any] = {
+    "model": "gpt-4o",
+    "input": [{"role": "user", "content": "Look up the weather in Nanjing"}],
+    "instructions": "Be brief.",
+    "max_output_tokens": 256,
+    "temperature": 0.2,
+    "tools": [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }
+    ],
+}
+
+
+def _responses_named(event_type: str, payload: dict[str, Any]) -> bytes:
+    body = {"type": event_type, **payload}
+    return (
+        f"event: {event_type}\n".encode("utf-8")
+        + b"data: "
+        + json.dumps(body, ensure_ascii=False).encode("utf-8")
+        + b"\n\n"
+    )
+
+
+def check_responses_request_fidelity() -> tuple[bool, list[str]]:
+    parsed = ResponsesRequest(**RESPONSES_FIELDS).model_dump()
+    dropped = sorted(set(RESPONSES_FIELDS) - set(parsed))
+    return not dropped, [
+        f"Responses 请求字段 {len(RESPONSES_FIELDS)} 个，schema 保留 {len(parsed)} 个",
+        f"被静默丢弃（dropped）: {dropped if dropped else '无'}",
+    ]
+
+
+async def _capture_responses_upstream_body() -> tuple[dict[str, Any], str | None]:
+    os.environ.setdefault("SHADOW_AGENT_UPSTREAM_BASE_URL", "http://127.0.0.1:9/v1")
+    payload = ResponsesRequest(**RESPONSES_FIELDS)
+    client = _FakeClient()
+    with patch("app.upstream._get_upstream_client", return_value=client):
+        await _forward_responses_to_upstream(
+            payload,
+            request_id="compat-check",
+            separated={"trusted_instruction": "Look up the weather in Nanjing", "untrusted_data": ""},
+        )
+    return client.captured_json or {}, client.captured_url
+
+
+def check_responses_upstream_fidelity(
+    captured: dict[str, Any], url: str | None
+) -> tuple[bool, list[str]]:
+    missing = sorted({"model", "input", "instructions", "stream"} - set(captured))
+    ok = not missing and isinstance(url, str) and url.endswith("/responses")
+    return ok, [
+        f"Responses 上游 URL: {url}",
+        f"未能抵达上游的字段: {missing if missing else '无'}；stream={captured.get('stream')!r}",
+    ]
+
+
+def check_responses_dlp_non_streaming() -> tuple[bool, list[str]]:
+    os.environ["SHADOW_AGENT_RESPONSE_DLP_MODE"] = "redact"
+    db = _memory_session()
+    try:
+        body = {
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": f"export {FAKE_SECRET}"}],
+                },
+                {
+                    "type": "function_call",
+                    "name": "write_file",
+                    "arguments": SECRET_IN_TOOL_ARGUMENTS,
+                },
+            ]
+        }
+        with _no_side_effects():
+            apply_response_dlp(body, request_id="compat-check", db=db)
+        survived = FAKE_SECRET in json.dumps(body, ensure_ascii=False)
+    finally:
+        db.close()
+    return not survived, [f"Responses 输出（文本 + 工具参数）经 DLP 后密钥仍在响应中: {survived}"]
+
+
+def check_responses_dlp_streaming() -> tuple[bool, list[str]]:
+    os.environ["SHADOW_AGENT_RESPONSE_DLP_MODE"] = "redact"
+    text = f"export {FAKE_SECRET} done"
+    split_at = text.index(FAKE_SECRET) + 6
+    frames = [
+        _responses_named(
+            "response.output_text.delta",
+            {"item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": text[:split_at]},
+        ),
+        _responses_named(
+            "response.output_text.delta",
+            {"item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": text[split_at:]},
+        ),
+        _responses_named(
+            "response.output_text.done",
+            {"item_id": "msg_1", "output_index": 0, "content_index": 0, "text": text},
+        ),
+        _responses_named(
+            "response.completed",
+            {
+                "response": {
+                    "output": [
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text}],
+                        }
+                    ]
+                }
+            },
+        ),
+    ]
+    inspector = ResponsesStream(
+        mode="redact", rules=[], request_id="compat-check", model="gpt-4o"
+    )
+    output = b"".join(inspector.process(frame) for frame in frames)
+    rendered = output.decode("utf-8", errors="replace")
+    survived = FAKE_SECRET in rendered
+    return not survived, [
+        f"Responses 流式输出（delta + done + completed）经 DLP 后密钥仍在其中: {survived}"
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--verbose", action="store_true", help="print every line of detail")
@@ -357,6 +495,7 @@ def main() -> int:
 
     upstream_body = asyncio.run(_capture_upstream_body())
     stream_output = asyncio.run(_capture_stream_output())
+    responses_body, responses_url = asyncio.run(_capture_responses_upstream_body())
 
     results: list[tuple[str, str, bool, list[str]]] = [
         ("1", "请求侧标准参数保真度", *check_request_field_fidelity()),
@@ -364,6 +503,10 @@ def main() -> int:
         ("3", "多轮工具会话（agent 工具循环）", *check_multi_turn_tool_conversation()),
         ("4", "响应侧 DLP（非流式 tool_calls 参数）", *check_response_dlp_non_streaming()),
         ("5", "响应侧 DLP（流式 tool_calls 参数）", *check_response_dlp_streaming(stream_output)),
+        ("6", "Responses API 请求字段保真度", *check_responses_request_fidelity()),
+        ("7", "Responses API 上游请求体保真度", *check_responses_upstream_fidelity(responses_body, responses_url)),
+        ("8", "Responses API 响应 DLP（非流式）", *check_responses_dlp_non_streaming()),
+        ("9", "Responses API 响应 DLP（流式含终止事件）", *check_responses_dlp_streaming()),
     ]
 
     failures = [item for item in results if not item[2]]

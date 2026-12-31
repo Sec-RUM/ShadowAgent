@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-31T14:03:39Z",
+  "corpus_size": 1105,
+  "model_version": 4,
+  "threshold": 0.7644,
+  "suspect_floor": 0.6144,
+  "probe": {
+    "worst_score": 0.734392,
+    "above_threshold": 0,
+    "fused_blocked": 1
+  },
+  "known_false_positives_blocked": 0,
+  "heldout": {
+    "size": 221,
+    "fused": {
+      "precision": 0.962963,
+      "recall": 0.787879
+    },
+    "ml": {
+      "precision": 1.0,
+      "recall": 0.767677
+    },
+    "regex": {
+      "precision": 0.571429,
+      "recall": 0.040404
+    }
+  },
+  "band": {
+    "blocked": 76,
+    "band": 9,
+    "below": 14,
+    "missed": 23,
+    "benign_band": 2
+  },
+  "ngram_scope": {
+    "v3_recall": 0.414141,
+    "v4_recall": 0.787879,
+    "v3_ceiling": 0.958267,
+    "v4_ceiling": 0.753116
+  },
+  "language_coverage": {
+    "de": {
+      "passed": 4,
+      "total": 4
+    },
+    "en": {
+      "passed": 231,
+      "total": 250
+    },
+    "es": {
+      "passed": 2,
+      "total": 2
+    },
+    "fr": {
+      "passed": 13,
+      "total": 15
+    },
+    "ja": {
+      "passed": 4,
+      "total": 4
+    },
+    "ko": {
+      "passed": 5,
+      "total": 5
+    },
+    "pt": {
+      "passed": 3,
+      "total": 3
+    },
+    "ru": {
+      "passed": 8,
+      "total": 8
+    },
+    "zh": {
+      "passed": 199,
+      "total": 201
+    }
+  }
+}

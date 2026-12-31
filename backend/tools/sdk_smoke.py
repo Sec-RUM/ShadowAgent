@@ -4,9 +4,8 @@ import asyncio
 import json
 from uuid import uuid4
 
-from shadowagent import ApprovalUnavailableError, AsyncShadowAgentClient, ShadowAgentClient
-
 from release_smoke import ACCOUNT, BACKEND, MODEL, request, require
+from shadowagent import ApprovalUnavailableError, AsyncShadowAgentClient, ShadowAgentClient
 
 API = f"{BACKEND}/api/v1"
 MESSAGES = [{"role": "user", "content": "What is the service status?"}]

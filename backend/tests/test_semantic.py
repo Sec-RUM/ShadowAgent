@@ -18,11 +18,11 @@ import unicodedata
 import pytest
 from fastapi.testclient import TestClient
 
+import security_engine
 from app.semantic import (
     CJK_NGRAM_SIZES,
     COVERAGE_TRUST_FLOOR,
     MAX_TOKEN_CHARS,
-    MODEL_FILENAME,
     OOD_PRIOR_LOGIT,
     UNICODE_NORMALIZATION,
     _sigmoid,
@@ -31,12 +31,11 @@ from app.semantic import (
     score_features,
     score_text,
     semantic_ml_check,
-    semantic_mode as get_semantic_mode,
     semantic_status,
     semantic_threshold,
 )
+from app.semantic import semantic_mode as get_semantic_mode
 from app.semantic_corpus import CORPUS
-import security_engine
 from security_engine import (
     INJECTION_DIRECTIVE_PATTERN,
     INJECTION_PATTERNS,

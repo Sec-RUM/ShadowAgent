@@ -40,10 +40,10 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from app.auth_helpers import _normalize_console_role
+from app.controls import hash_password
 from app.utils import _normalized_email
 from database import get_db
 from models import ConsoleUser, Organization, OrganizationMembership, SsoConnection
-from security_controls import hash_password
 
 logger = logging.getLogger("shadow_agent.sso")
 

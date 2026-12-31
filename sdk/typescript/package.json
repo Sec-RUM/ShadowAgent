@@ -1,0 +1,55 @@
+{
+  "name": "shadowagent",
+  "version": "0.4.1",
+  "description": "Official TypeScript/Node SDK for the ShadowAgent AI agent security gateway (zero runtime dependencies).",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Sec-RUM/ShadowAgent/tree/main/sdk/typescript#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sec-RUM/ShadowAgent.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/Sec-RUM/ShadowAgent/issues"
+  },
+  "keywords": [
+    "llm",
+    "security",
+    "prompt-injection",
+    "gateway",
+    "ai-safety"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "lint": "node scripts/lint.mjs",
+    "test": "node --test test/*.test.mjs",
+    "pack:smoke": "node scripts/verify-pack.mjs",
+    "prepublishOnly": "npm run lint && npm run typecheck && npm run build && npm test"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

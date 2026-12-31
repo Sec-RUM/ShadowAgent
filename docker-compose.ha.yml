@@ -1,0 +1,57 @@
+# High-availability overlay: Redis shared state + multi-worker backend.
+#
+# Compose with the PostgreSQL overlay (recommended; SQLite is not suitable for
+# multiple concurrent writer processes):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml -f docker-compose.ha.yml up -d --build
+#
+# The overlay:
+#   - starts redis:7-alpine with a healthcheck and persistent AOF volume;
+#   - builds the backend image with INSTALL_REDIS=true;
+#   - points the backend at Redis via SHADOW_AGENT_REDIS_URL;
+#   - runs the backend with SHADOW_AGENT_WORKERS uvicorn workers (default 2).
+#
+# Shared through Redis: rate limiting, console login lockout, SSE event
+# fan-out across instances, and the webhook alert queue + delivery idempotency.
+# Orchestrators should probe GET /ready for readiness and GET /health for
+# liveness. For multiple containers, run each replica behind a load balancer
+# that removes instances when /ready is non-200; scale the pool sizing only
+# after re-measuring it for the target topology (see backend/README.md).
+#
+# Overridable from the environment:
+#   SHADOW_AGENT_WORKERS (default 2)
+
+services:
+  backend:
+    build:
+      args:
+        INSTALL_REDIS: "true"
+    environment:
+      SHADOW_AGENT_REDIS_URL: redis://redis:6379/0
+      SHADOW_AGENT_WORKERS: ${SHADOW_AGENT_WORKERS:-2}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # Readiness (DB + schema + Redis), not just the liveness /health probe.
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  redis:
+    # Pinned multi-arch manifest digest; refresh via docs/releasing.md.
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - shadowagent-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  shadowagent-redis-data:

@@ -13,13 +13,14 @@ from sqlalchemy.orm import Session
 
 from app.alerts import enqueue_alert
 from app.auth_helpers import _principal_label
+from app.controls import Principal, redact_text, sanitize_json
 from app.dlp import redact_for_log
 from app.events import publish_event
-from app.metrics import record_security_decision
+from app.greyband import detect_language
+from app.metrics import record_greyband_event, record_security_decision
+from app.security import AuditDecision
 from database import SessionLocal
 from models import AlertEvent, ApprovalRequest, AuditLog, InterceptLog
-from security_controls import Principal, redact_text, sanitize_json
-from security_engine import AuditDecision
 
 logger = logging.getLogger("shadow_agent.gateway")
 
@@ -401,6 +402,11 @@ def _log_semantic_monitor_event(
 
     threat_label = _threat_label_from_decision(decision, layer)
     record_security_decision(layer=layer, threat_type=threat_label, action="Monitored")
+    record_greyband_event(
+        layer=layer,
+        language=detect_language(original_prompt or source_excerpt),
+        score=decision.risk_score,
+    )
 
     log_details = {
         "request_id": request_id,

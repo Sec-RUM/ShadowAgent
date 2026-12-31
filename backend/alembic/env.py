@@ -6,8 +6,9 @@ import sys
 from logging.config import fileConfig
 from pathlib import Path
 
-from alembic import context
 from sqlalchemy import engine_from_config, pool
+
+from alembic import context
 
 # Make backend/ importable (models, database, env_loader) regardless of cwd.
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -18,8 +19,8 @@ from env_loader import load_local_env  # noqa: E402
 
 load_local_env()
 
-from database import DATABASE_URL, Base  # noqa: E402
 import models  # noqa: E402,F401  (registers ORM models on Base.metadata)
+from database import DATABASE_URL, Base  # noqa: E402
 
 config = context.config
 

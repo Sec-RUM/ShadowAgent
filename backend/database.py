@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
-from typing import Generator
+from typing import Any, Generator
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -15,10 +16,26 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 logger = logging.getLogger("shadow_agent.db")
 
 
+def _normalize_database_url(url: str) -> str:
+    """Normalize PostgreSQL URLs onto the psycopg (v3) driver.
+
+    SQLAlchemy maps bare ``postgresql://`` to psycopg2, which the PostgreSQL
+    extra does not ship. ``requirements-postgres.txt`` installs
+    ``psycopg[binary]``, so both the legacy ``postgres://`` alias and a plain
+    ``postgresql://`` URL are rewritten to ``postgresql+psycopg://``. URLs that
+    name a driver explicitly (e.g. ``postgresql+psycopg2://``) pass through.
+    """
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def _configured_database_url() -> str:
     explicit_url = os.getenv("SHADOW_AGENT_DATABASE_URL", "").strip()
     if explicit_url:
-        return explicit_url
+        return _normalize_database_url(explicit_url)
 
     configured_path = os.getenv("SHADOW_AGENT_DATABASE_PATH", "").strip()
     if configured_path:
@@ -254,12 +271,168 @@ SessionLocal = sessionmaker(
 )
 
 _init_lock = Lock()
+_BOOTSTRAP_ADVISORY_LOCK_KEY = 764389125
+
+
+@contextmanager
+def startup_bootstrap_lock() -> Generator[None, None, None]:
+    """Serialize import-time schema bootstrap across processes on PostgreSQL.
+
+    ``alembic upgrade head`` is the migration path, but ``main`` still runs
+    ``init_database()`` + default seeding at import so SQLite/development
+    deployments self-initialize. Under ``uvicorn --workers N`` every worker
+    imports ``main`` concurrently; on PostgreSQL a session-level advisory lock
+    makes that one-time bootstrap safe. SQLite stays single-process (the
+    in-process lock + WAL cover normal use).
+    """
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    with engine.connect() as lock_connection:
+        lock_connection.execute(
+            text("SELECT pg_advisory_lock(:key)"),
+            {"key": _BOOTSTRAP_ADVISORY_LOCK_KEY},
+        )
+        try:
+            yield
+        finally:
+            try:
+                lock_connection.execute(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {"key": _BOOTSTRAP_ADVISORY_LOCK_KEY},
+                )
+            except Exception:
+                logger.exception("Failed to release startup bootstrap advisory lock")
+
+
+_RUNTIME_DDL_MODES = frozenset({"auto", "always", "never"})
+BACKEND_DIR = Path(__file__).resolve().parent
+
+
+def runtime_ddl_mode() -> str:
+    """Resolve ``SHADOW_AGENT_RUNTIME_DDL``: auto (default) | always | never."""
+    raw = os.getenv("SHADOW_AGENT_RUNTIME_DDL", "auto").strip().lower()
+    if raw in _RUNTIME_DDL_MODES:
+        return raw
+    logger.warning("Invalid SHADOW_AGENT_RUNTIME_DDL=%r; using auto.", raw)
+    return "auto"
+
+
+def should_run_runtime_ddl() -> bool:
+    """True when this process may create/alter schema at startup.
+
+    ``auto`` lets SQLite self-initialize while treating PostgreSQL as
+    Alembic-managed (verify-only), so a fresh PostgreSQL deployment starts
+    solely from ``alembic upgrade head``.
+    """
+    mode = runtime_ddl_mode()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return engine.dialect.name == "sqlite"
+
+
+def expected_alembic_heads() -> tuple[str, ...] | None:
+    """Resolve migration heads from the bundled Alembic scripts."""
+    try:
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        config = Config(str(BACKEND_DIR / "alembic.ini"))
+        config.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+        return tuple(sorted(ScriptDirectory.from_config(config).get_heads()))
+    except Exception as exc:
+        logger.error("Could not resolve Alembic migration heads: %s", exc)
+        return None
+
+
+def current_alembic_revision() -> str | None:
+    """Return the stamped revision, or None when ``alembic_version`` is absent."""
+    with engine.connect() as connection:
+        if "alembic_version" not in set(inspect(connection).get_table_names()):
+            return None
+        row = connection.execute(
+            text("SELECT version_num FROM alembic_version LIMIT 1")
+        ).first()
+        return str(row[0]) if row and row[0] else ""
+
+
+def database_schema_state() -> dict[str, Any]:
+    """Describe the database's Alembic state for readiness/startup checks."""
+    try:
+        revision = current_alembic_revision()
+    except Exception as exc:
+        logger.error("Schema inspection failed: %s", exc)
+        return {"ok": False, "state": "error", "error": type(exc).__name__}
+    heads = expected_alembic_heads()
+    head = heads[0] if heads and len(heads) == 1 else (",".join(heads) if heads else None)
+    if revision is None:
+        # Dev/test databases built by create_all carry no Alembic stamp. They
+        # are runnable, just unmanaged; production must migrate explicitly.
+        return {"ok": True, "state": "unmanaged", "revision": None, "head": head}
+    if not heads:
+        return {"ok": False, "state": "unknown", "revision": revision, "head": None}
+    if revision in heads:
+        return {"ok": True, "state": "current", "revision": revision, "head": head}
+    return {"ok": False, "state": "behind", "revision": revision, "head": head}
+
+
+def verify_database_schema() -> None:
+    """Fail fast unless Alembic owns the schema and it is at the current head.
+
+    Production runtime does not create tables (``SHADOW_AGENT_RUNTIME_DDL``
+    resolves to verify-only on PostgreSQL); apply migrations with
+    ``python -m alembic upgrade head`` before starting the service.
+    """
+    state = database_schema_state()
+    status = state.get("state")
+    if status == "unmanaged":
+        raise RuntimeError(
+            "Database schema is not managed by Alembic (no alembic_version table). "
+            "Run `python -m alembic upgrade head` before starting the server, or set "
+            "SHADOW_AGENT_RUNTIME_DDL=always for a disposable development database."
+        )
+    if status == "behind":
+        raise RuntimeError(
+            f"Database schema revision {state.get('revision')!r} is behind the "
+            f"migration head {state.get('head')!r}; run `python -m alembic upgrade head` "
+            "before starting the server."
+        )
+    if not state.get("ok"):
+        raise RuntimeError(
+            "Database schema could not be verified against Alembic "
+            f"(state={status!r}): {state.get('error', 'unknown error')}"
+        )
+    import models  # noqa: F401  (register Base.metadata when imported standalone)
+
+    existing_tables = set(inspect(engine).get_table_names())
+    missing = sorted(set(Base.metadata.tables) - existing_tables)
+    if missing:
+        raise RuntimeError(
+            "Database schema is missing tables required by the current code: "
+            f"{', '.join(missing)}. Run `python -m alembic upgrade head` before starting."
+        )
 
 
 def init_database() -> None:
+    """Prepare the database for serving on startup.
+
+    ``SHADOW_AGENT_RUNTIME_DDL`` controls runtime schema changes:
+
+    - ``auto`` (default): SQLite self-initializes via ``create_all`` plus the
+      lightweight migrations/backfill; PostgreSQL is treated as Alembic-managed
+      and only verified.
+    - ``always``: run runtime DDL on any dialect (disposable test databases,
+      legacy self-initializing deployments).
+    - ``never``: never run DDL; verify the Alembic head on any dialect.
+    """
     with _init_lock:
         import models  # noqa: F401
 
+        if not should_run_runtime_ddl():
+            verify_database_schema()
+            return
         Base.metadata.create_all(bind=engine)
         _apply_lightweight_migrations()
         _backfill_intercept_log_request_ids()
@@ -326,7 +499,7 @@ def _apply_lightweight_migrations() -> None:
             if "system_managed" not in policy_columns:
                 connection.execute(
                     text(
-                        "ALTER TABLE security_policies ADD COLUMN system_managed BOOLEAN NOT NULL DEFAULT 0"
+                        "ALTER TABLE security_policies ADD COLUMN system_managed BOOLEAN NOT NULL DEFAULT FALSE"
                     )
                 )
 
@@ -335,7 +508,7 @@ def _apply_lightweight_migrations() -> None:
             if "system_managed" not in tool_columns:
                 connection.execute(
                     text(
-                        "ALTER TABLE tool_policies ADD COLUMN system_managed BOOLEAN NOT NULL DEFAULT 0"
+                        "ALTER TABLE tool_policies ADD COLUMN system_managed BOOLEAN NOT NULL DEFAULT FALSE"
                     )
                 )
 
@@ -378,7 +551,7 @@ def _apply_lightweight_migrations() -> None:
             if "is_active" not in user_columns:
                 connection.execute(
                     text(
-                        "ALTER TABLE console_users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"
+                        "ALTER TABLE console_users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT TRUE"
                     )
                 )
 

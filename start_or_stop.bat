@@ -19,7 +19,7 @@ if %errorlevel% equ 0 (
 ) else (
     echo [MODE] No services running - starting up...
     start "" /min cmd /k "title Frontend && cd /d D:\02_Projects\Github_projects\ShadowAgent\frontend && npm run dev"
-    start "" /min cmd /k "title Backend && cd /d D:\02_Projects\Github_projects\ShadowAgent\backend && python -m uvicorn main:app --reload"
+    start "" /min cmd /k "title Backend && cd /d D:\02_Projects\Github_projects\ShadowAgent\backend && C:\Users\rum12\.workbuddy\binaries\python\envs\shadowagent\Scripts\python.exe -m uvicorn main:app --reload"
     echo [DONE] Frontend + Backend started, windows minimized to taskbar.
     exit
 )

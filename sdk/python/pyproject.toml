@@ -6,10 +6,12 @@ build-backend = "setuptools.build_meta"
 name = "shadowagent"
 version = "0.4.1"
 description = "Python client SDK for the Shadow Agent LLM security gateway"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["httpx>=0.27"]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+authors = [{ name = "ShadowAgent maintainers" }]
 keywords = ["llm", "security", "prompt-injection", "gateway", "ai-safety"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -21,6 +23,12 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Security",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Sec-RUM/ShadowAgent"
+Repository = "https://github.com/Sec-RUM/ShadowAgent"
+Issues = "https://github.com/Sec-RUM/ShadowAgent/issues"
+Changelog = "https://github.com/Sec-RUM/ShadowAgent/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 include = ["shadowagent*"]

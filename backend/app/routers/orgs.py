@@ -15,11 +15,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.audit import _record_admin_action
 from app.auth_helpers import _normalize_console_role
+from app.controls import Principal, require_admin, require_client
 from app.schemas import (
     OrgCreateRequest,
     OrgMemberAddRequest,
@@ -28,7 +29,6 @@ from app.schemas import (
     SsoUpsertRequest,
 )
 from app.tenancy import (
-    ORG_ROLES,
     normalize_org_slug,
     principal_user_id,
     require_org_admin,
@@ -42,6 +42,7 @@ from models import (
     AlertEvent,
     ApprovalRequest,
     AuditLog,
+    BudgetPolicy,
     ConsoleUser,
     CustomRule,
     InterceptLog,
@@ -53,7 +54,6 @@ from models import (
     SsoConnection,
     ToolPolicy,
 )
-from security_controls import Principal, require_admin, require_client
 
 router = APIRouter(prefix="/api/v1/orgs", tags=["organizations"])
 
@@ -68,6 +68,7 @@ _ORG_DATA_MODELS = (
     CustomRule,
     ManagedApiKey,
     ToolPolicy,
+    BudgetPolicy,
 )
 
 

@@ -18,10 +18,15 @@
 
 - [ ] 入口已启用 TLS（反代/负载均衡终止），HTTP 明文端口未对外暴露
 - [ ] 数据库卷启用静态加密并有备份策略
+- [ ] 容器镜像 healthcheck 使用 `/health`（存活）；若使用负载均衡/编排，`/ready` 已接入就绪检查并实测摘除不可用实例
 - [ ] 单实例部署：容器以非 root 用户运行，healthcheck 通过
-- [ ] 多实例部署：`INSTALL_REDIS=true` 构建 + `SHADOW_AGENT_REDIS_URL` 已配置，且 `/health` 返回 `"shared_state": "redis"`
+- [ ] 多实例/多 worker 部署：使用 PostgreSQL（非 SQLite）、`INSTALL_REDIS=true` 构建 + `SHADOW_AGENT_REDIS_URL` 已配置，且 `/health` 返回 `"shared_state": "redis"`
+- [ ] 多实例/多 worker 部署：负载均衡/编排探针用 `GET /ready`（非 `/health`），确认数据库、Alembic 版本与 Redis `PING` 均就绪；`SHADOW_AGENT_WORKERS`（或等效多副本）已设置
+- [ ] 多实例/多 worker 部署：已重测连接池峰值（`SHADOW_AGENT_DB_POOL_SIZE` / `MAX_OVERFLOW`），未照抄 SQLite 的 20+40；并跑过 `tools/ha_smoke.py`（双实例登录锁定/限流/SSE/告警一次/摘实例）
+- [ ] 多实例/多 worker 部署：Alembic 迁移由单一 Job/入口执行完成后再滚动副本；SSE 订阅客户端经负载均衡可跨实例收到事件
 - [ ] 上游 LLM 提供商的 API key 仅存在于后端环境，从未下发到前端
-- [ ] Alembic 迁移在部署流程中执行（容器入口已内置）
+- [ ] Alembic 迁移在部署流程中执行（容器入口已内置）；PostgreSQL 生产运行期不执行 DDL（`SHADOW_AGENT_RUNTIME_DDL` 默认 `auto` = 仅校验版本），全新库先 `alembic upgrade head`，版本缺失/落后时启动快速失败
+- [ ] 迁移回滚路径已验证：`upgrade head` → `alembic check` → `downgrade base` → `upgrade head` → `alembic check`（CI PostgreSQL job 与 `tests/test_migration_roundtrip.py` 守护）
 
 ## 3. 安全验证
 
@@ -97,8 +102,18 @@
   c=32 峰值 23 条；持有时长 8–24ms，与 handler 的 ~2ms CPU 时间无关）。
   历史教训：该指标此前**完全不存在**，池饱和时网关静默停摆（零字节返回、无 5xx、无日志），
   排查耗时一整轮会话，最终靠 `faulthandler` 抓栈才发现。
-- [ ] 备份恢复演练至少完成一次
+- [ ] 备份恢复演练至少完成一次：PostgreSQL 使用 `backend/tools/pg_backup_restore.py drill`（或等价 `pg_dump`/`pg_restore` 流程）恢复到隔离目标库并核对表集合、Alembic 版本、行数及组织/策略业务键；`--docker-image postgres:16-alpine` 可在无客户端工具的宿主机执行
+- [ ] 备份策略与恢复 Runbook 已记录（备份频率/保留期/pgBackRest 或 WAL 归档、加密、恢复耗时与切换步骤）
+- [ ] PostgreSQL 已启用 `pg_stat_statements` 或等价慢查询观测，保留期批量清理与高频查询的索引/锁等待已检查
 - [ ] Redis 故障时的 fail-open 降级行为已纳入应急预案（限流退化为单实例）
+- [ ] 成本治理已核对：`SHADOW_AGENT_MODEL_PRICING` 覆盖实际使用的模型；控制台「用量与成本」中未定价模型提示符合预期（金额为未知 NULL 而非 0，仅受 Token 预算约束）
+- [ ] 预算策略已按组织 / 密钥 / 模型配置并评审；硬阈值拒绝返回 402（`dimension=budget`）并写入 `AuditLog`，软阈值仅每周期告警一次并推送 Webhook（`event=budget_threshold`）；平台共享预算对组织管理员只读
+- [ ] Prometheus 已接入预算指标告警：`shadow_agent_budget_usage_ratio` 接近 1 预警、`shadow_agent_budget_rejected_total{dimension}` 增长、`shadow_agent_budget_soft_alerts_total`
+- [ ] 已了解预算的最终一致边界：用量在模型响应后记账，聚合按 `SHADOW_AGENT_BUDGET_CACHE_SECONDS`（默认 5s）进程内缓存；多副本并发下硬阈值可能被超额一次响应 / 一个 TTL 窗口，不能替代上游账户的硬限额
+- [ ] 已按需评估 `SHADOW_AGENT_BUDGET_CACHE_SECONDS`（设为 0 关闭缓存，代价是每请求一次聚合查询）
+- [ ] 灰带数据飞轮已按 [greyband-flywheel-sop.md](./greyband-flywheel-sop.md) 演练：管理员无需 CLI 即可在控制台「监控 → 灰带标注」筛选、快捷标注（attack/benign/unsure + 备注）、导出 JSONL 并跳转对应拦截日志；`benign` 标注作为误报投诉回流纳入 `false_positive_rate`
+- [ ] Prometheus 已接入灰带漂移指标：`shadow_agent_greyband_rate`、`shadow_agent_greyband_events_total{layer,language}`、`shadow_agent_greyband_labels_total{label}`、`shadow_agent_greyband_score_bucket`；并按周复核 `GET /api/v1/greyband/stats` 的灰带率与分数/语言/规则分布
+- [ ] 语料合入已固定走 `python tools/corpus_gate.py`（语言覆盖矩阵 + 字符 n-gram 范围消融 + 留出集/探针天花板/误报台账对比）：有回归会阻断且不更新 `docs/benchmarks/semantic-baseline.json` 与基准文档；仅当同族漏检成批出现且补语料出现明显负迁移时才触发路线图 B4 评估
 
 ## 5. 合规
 
@@ -202,7 +217,9 @@ stdout 消费与限流/上游三条要求，否则测得的数字无效）。
   `npm test`（邮箱形状、注册状态文案等分支逻辑）。新增此类判定必须抽成纯函数并补用例，
   否则形成无人守的空白 —— `next build` + `tsc` 不会因为「把网络故障写成策略结论」而变红。
 - 拦截规则误报/漏报反馈渠道已建立
-- 版本发布走 CI 全绿后发布
+- **发布与供应链**：版本号规则、tag 发布流水线、SDK 打包/安装 smoke、镜像 SBOM/cosign 签名校验、
+  `docker compose` 备份/一键升级/回滚见[发布与供应链指南](releasing.md)；发版前运行
+  `cd backend && python tools/release_notes.py --check --tag vX.Y.Z` 与发布相关测试。
 
 ## 8. 复跑发布验收
 
@@ -229,8 +246,11 @@ try {
 `python -m playwright install chromium` 安装 Chromium，再运行不带 `--channel` 的命令。
 
 正式上线前，用测试环境的供应商凭据和合成数据再走一次第 3 节的真实客户端验收。
-升级现有部署时先备份数据卷，再用 `docker compose up -d --build` 重建服务并保留原卷，
-随后核对登录、网关健康状态和一次流式调用。
+升级现有部署时先备份数据卷（SQLite 在线备份或 `python backend/tools/pg_backup_restore.py backup ...`），
+再按[发布与供应链指南](releasing.md)执行一键升级
+（`git fetch --tags && git checkout vX.Y.Z && docker compose up -d --build --wait --wait-timeout 180`，
+PostgreSQL/HA 叠加同样的 `-f docker-compose.postgres.yml -f docker-compose.ha.yml`），
+随后核对 `/health`、`/ready`、登录、网关健康状态和一次流式调用；回滚与数据恢复步骤见同一文档。
 
 ### 复查正常请求误报
 
@@ -240,6 +260,28 @@ try {
 本地替身。命令给出的耗时包含 HTTP、网关判断和替身响应，可用于比较同一台机器上的改动。
 召回率和集成这批用例前的留出基线见[检测基准](benchmarks/injection-detection.md)。后续评估向量方案时，
 应先固定这组良性回归以及独立留出集，再比较误报、召回和延迟。
+
+### PostgreSQL（可选，一等支持）
+
+SQLite 仍是默认数据库；需要 PostgreSQL 时：
+
+1. 后端安装 `requirements-postgres.txt`（提供 `psycopg[binary]`）；
+2. 设置 `SHADOW_AGENT_DATABASE_URL=postgresql://user:pass@host:5432/db`
+   （`postgres://` / 裸 `postgresql://` 会自动规范化为 `postgresql+psycopg://`）；
+3. 先跑迁移：`python -m alembic upgrade head`（容器入口已自动执行）。
+
+Compose 叠加文件不改默认 SQLite：
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d --build
+```
+
+CI 的 `backend-tests-postgres` job 会在 PostgreSQL 16 上执行 `alembic upgrade head`、
+`alembic check`、`downgrade base` → `upgrade head` 回滚验证、完整 pytest 套件，以及
+`tools/pg_backup_restore.py drill` 备份恢复演练。移植到 PostgreSQL / 多 worker 时**必须重测连接池峰值**
+（`database.py::_pool_kwargs` 的 20+40 是 SQLite 实测值，不要照抄）。备份改用
+`pg_dump` / `pg_restore`（推荐直接用 `tools/pg_backup_restore.py` 并核对恢复结果）；
+下文 `sqlite_backup.py` 仅适用于 SQLite。
 
 ### SQLite 备份与恢复演练
 

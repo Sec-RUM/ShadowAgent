@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from conftest import normal_payload
 from fastapi.testclient import TestClient
 
 

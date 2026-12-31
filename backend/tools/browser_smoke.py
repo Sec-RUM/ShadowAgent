@@ -6,7 +6,6 @@ import re
 from uuid import uuid4
 
 from playwright.sync_api import Page, expect, sync_playwright
-
 from release_smoke import ACCOUNT, BACKEND, CONSOLE, MODEL, request, require
 
 

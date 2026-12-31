@@ -66,6 +66,9 @@ import { SettingsView } from "./views/settings-view";
 import { HelpView } from "./views/help-view";
 import { RulesView } from "./views/rules-view";
 import { OrgsView } from "./views/orgs-view";
+import { UsageView } from "./views/usage-view";
+import { BudgetsView } from "./views/budgets-view";
+import { GreybandView } from "./views/greyband-view";
 
 const SecurityDashboard = dynamic(() => import("./components/security-dashboard"), { ssr: false });
 
@@ -804,6 +807,20 @@ export default function Home() {
       switching={orgSwitchBusy} switchOrg={switchActiveOrg} addToast={addToast} />
   );
 
+  const renderUsage = () => (
+    <UsageView connection={connection} refreshSeconds={refreshSeconds} addToast={addToast}
+      onConfigureBudgets={() => navigateTo("budgets")} />
+  );
+
+  const renderBudgets = () => (
+    <BudgetsView connection={connection} refreshSeconds={refreshSeconds} addToast={addToast} />
+  );
+
+  const renderGreyband = () => (
+    <GreybandView connection={connection} refreshSeconds={refreshSeconds} addToast={addToast}
+      onInspect={(requestId) => navigateTo("logs", { request_id: requestId })} />
+  );
+
   const renderContent = () => {
     if (effectiveView === "chat") return renderChat();
     if (effectiveView === "metrics") return renderMetrics();
@@ -815,6 +832,9 @@ export default function Home() {
     if (effectiveView === "rules") return <RulesView connection={connection} addToast={addToast} />;
     if (effectiveView === "keys") return renderManagedKeys();
     if (effectiveView === "orgs") return renderOrgs();
+    if (effectiveView === "usage") return renderUsage();
+    if (effectiveView === "budgets") return renderBudgets();
+    if (effectiveView === "greyband") return renderGreyband();
     if (effectiveView === "gateway") return renderGateway();
     if (effectiveView === "settings") return renderSettings();
     if (effectiveView === "help") return renderHelp();

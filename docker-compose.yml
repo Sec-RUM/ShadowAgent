@@ -42,6 +42,11 @@ services:
       # deny (default) keeps the tool allowlist strict; set "allow" when
       # connecting real agents whose tool names are not enumerated as policies.
       SHADOW_AGENT_UNKNOWN_TOOL_POLICY: ${SHADOW_AGENT_UNKNOWN_TOOL_POLICY:-deny}
+      # Data-plane quotas: per API key, optional per organization, and whether
+      # proxy headers may set the client IP for the control-plane limiter.
+      SHADOW_AGENT_KEY_RATE_LIMIT_PER_MINUTE: ${SHADOW_AGENT_KEY_RATE_LIMIT_PER_MINUTE:-}
+      SHADOW_AGENT_ORG_RATE_LIMIT_PER_MINUTE: ${SHADOW_AGENT_ORG_RATE_LIMIT_PER_MINUTE:-0}
+      SHADOW_AGENT_TRUST_PROXY_HEADERS: ${SHADOW_AGENT_TRUST_PROXY_HEADERS:-false}
       # How much of a prompt is masked before it is written to intercept_logs /
       # audit_logs: secrets (default) | full | off. "off" stores payloads as
       # received and is only for forensic deployments.
@@ -62,7 +67,14 @@ services:
       # ride an HTTP(S)_PROXY inherited from the environment.
       SHADOW_AGENT_UPSTREAM_TRUST_ENV: ${SHADOW_AGENT_UPSTREAM_TRUST_ENV:-false}
       SHADOW_AGENT_REDIS_URL: ${SHADOW_AGENT_REDIS_URL:-}
+      # Uvicorn worker processes inside the container (default 1 = single
+      # process). Multi-worker / multi-replica deployments need Redis + a
+      # client-server database; see docker-compose.ha.yml and backend/README.md.
+      SHADOW_AGENT_WORKERS: ${SHADOW_AGENT_WORKERS:-1}
       SHADOW_AGENT_LOG_RETENTION_DAYS: ${SHADOW_AGENT_LOG_RETENTION_DAYS:-180}
+      SHADOW_AGENT_MODEL_PRICING: ${SHADOW_AGENT_MODEL_PRICING:-}
+      SHADOW_AGENT_USAGE_RETENTION_DAYS: ${SHADOW_AGENT_USAGE_RETENTION_DAYS:-180}
+      SHADOW_AGENT_METRICS_MODEL_ALLOWLIST: ${SHADOW_AGENT_METRICS_MODEL_ALLOWLIST:-}
       SHADOW_AGENT_INTERCEPT_LOG_RETENTION_DAYS: ${SHADOW_AGENT_INTERCEPT_LOG_RETENTION_DAYS:-${SHADOW_AGENT_LOG_RETENTION_DAYS:-180}}
       SHADOW_AGENT_ALERT_RETENTION_DAYS: ${SHADOW_AGENT_ALERT_RETENTION_DAYS:-${SHADOW_AGENT_LOG_RETENTION_DAYS:-180}}
       SHADOW_AGENT_REPLAY_RETENTION_DAYS: ${SHADOW_AGENT_REPLAY_RETENTION_DAYS:-${SHADOW_AGENT_LOG_RETENTION_DAYS:-180}}

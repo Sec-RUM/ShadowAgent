@@ -11,14 +11,14 @@ from sqlalchemy.orm import Session
 
 from app.audit import _decision_payload
 from app.auth_helpers import _principal_label
+from app.controls import Principal, require_admin, sanitize_json
 from app.schemas import ReplayRequest
+from app.security import behavior_risk_check
 from app.serializers import _serialize_replay_run
 from app.tenancy import new_row_org_id, scoped_query
 from app.utils import _json_loads_safe
 from database import get_db
 from models import InterceptLog, ReplayRun
-from security_controls import Principal, require_admin, sanitize_json
-from security_engine import behavior_risk_check
 
 router = APIRouter(prefix="/api/v1/replays", tags=["replays"])
 

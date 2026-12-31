@@ -9,7 +9,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.dlp import (
-    BUILTIN_DLP_PATTERNS,
     ScanOutcome,
     StreamingDlpScanner,
     apply_redactions,
@@ -447,7 +446,7 @@ def test_redaction_keeps_tool_argument_json_parsable(
 def test_console_alerts_follow_risk_order_and_link_to_stream(score, expected, monkeypatch):
     from uuid import uuid4
 
-    from app.dlp import DlpMatch, ScanOutcome, _log_dlp_event
+    from app.dlp import DlpMatch, _log_dlp_event
     from database import SessionLocal
     from models import AlertEvent, InterceptLog
 
